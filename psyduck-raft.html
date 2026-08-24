@@ -1,0 +1,1762 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+  <title>Sleepy Psyduck River Raft</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a1628;
+      display: flex; justify-content: center; align-items: center;
+      overflow: auto;
+      font-family: system-ui, -apple-system, sans-serif;
+      touch-action: none; user-select: none;
+    }
+    canvas {
+      display: block;
+      background: #1a3a5c;
+      border-radius: 10px;
+      box-shadow: 0 0 40px rgba(0,0,0,0.55);
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="420" height="720"></canvas>
+
+  <script>
+    // ============================================================
+    // Sleepy Psyduck River Raft
+    // Single / Split Versus / Shared Battle (bump each other)
+    // ============================================================
+
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    const SINGLE_W = 420;
+    const WIDE_W = 840;   // versus + shared
+    const H = 720;
+
+    function resizeCanvas() {
+      const maxW = window.innerWidth - 24;
+      const maxH = window.innerHeight - 24;
+      const aspect = canvas.width / canvas.height;
+      let w = Math.min(maxW, canvas.width);
+      let h = w / aspect;
+      if (h > maxH) { h = maxH; w = h * aspect; }
+      if (w < maxW && h < maxH) {
+        const scale = Math.min(maxW / canvas.width, maxH / canvas.height, 1.35);
+        w = canvas.width * scale;
+        h = canvas.height * scale;
+      }
+      canvas.style.width = Math.floor(w) + 'px';
+      canvas.style.height = Math.floor(h) + 'px';
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    let mode = 'menu';          // 'menu' | 'single' | 'versus' | 'shared' | 'leaderboard'
+    let lastTime = 0;
+    let menuSelection = 0;     // 0 single, 1 versus, 2 shared, 3 leaderboard
+    let gameTime = 0;
+    const LB_KEY = 'psyduckRaftLeaderboard';
+    const LB_MAX = 10;
+
+    function loadLeaderboard() {
+      try {
+        const raw = localStorage.getItem(LB_KEY);
+        if (!raw) return [];
+        const arr = JSON.parse(raw);
+        return Array.isArray(arr) ? arr : [];
+      } catch (_) { return []; }
+    }
+
+    function saveLeaderboard(entries) {
+      try {
+        localStorage.setItem(LB_KEY, JSON.stringify(entries.slice(0, LB_MAX)));
+      } catch (_) {}
+    }
+
+    function submitScore(score, label) {
+      if (!score || score <= 0) return;
+      const entries = loadLeaderboard();
+      entries.push({
+        score: Math.floor(score),
+        label: label || 'Player',
+        date: new Date().toISOString().slice(0, 10)
+      });
+      entries.sort((a, b) => b.score - a.score);
+      saveLeaderboard(entries);
+    }
+
+    // Shared obstacles (versus uses localX 0..420 mirrored; shared uses world X)
+    let sharedRockTimer = 1.0;
+    let sharedFishTimer = 2.5;
+    let sharedRocks = [];
+    let sharedFishes = [];
+    let worldScrollY = 0;      // one scroll for shared mode background
+
+    // ------------------------------------------------------------
+    // Web Audio – procedural SFX (no external files)
+    // ------------------------------------------------------------
+    let audioCtx = null;
+    let streamNodes = null;   // ambient loop nodes
+
+    function ensureAudio() {
+      if (audioCtx) return audioCtx;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+      return audioCtx;
+    }
+
+    function resumeAudio() {
+      const ctx = ensureAudio();
+      if (ctx && ctx.state === 'suspended') ctx.resume();
+      return ctx;
+    }
+
+    // White noise buffer helper
+    function makeNoiseBuffer(ctx, seconds) {
+      const len = Math.floor(ctx.sampleRate * seconds);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      return buf;
+    }
+
+    function startStreamAmbience() {
+      const ctx = resumeAudio();
+      if (!ctx || streamNodes) return;
+
+      // Layered filtered noise = flowing stream
+      const noiseBuf = makeNoiseBuffer(ctx, 2.5);
+      const src = ctx.createBufferSource();
+      src.buffer = noiseBuf;
+      src.loop = true;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 480;
+      filter.Q.value = 0.55;
+
+      const filter2 = ctx.createBiquadFilter();
+      filter2.type = 'lowpass';
+      filter2.frequency.value = 900;
+
+      const gain = ctx.createGain();
+      gain.gain.value = 0.07;
+
+      // Soft low rumble (distant current)
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = 55;
+      const oscGain = ctx.createGain();
+      oscGain.gain.value = 0.025;
+
+      // Gentle LFO on noise volume for living water
+      const lfo = ctx.createOscillator();
+      lfo.frequency.value = 0.15;
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.value = 0.015;
+      lfo.connect(lfoGain);
+      lfoGain.connect(gain.gain);
+
+      src.connect(filter);
+      filter.connect(filter2);
+      filter2.connect(gain);
+      gain.connect(ctx.destination);
+
+      osc.connect(oscGain);
+      oscGain.connect(ctx.destination);
+
+      src.start();
+      osc.start();
+      lfo.start();
+
+      streamNodes = { src, osc, lfo, gain };
+    }
+
+    function stopStreamAmbience() {
+      if (!streamNodes) return;
+      try {
+        streamNodes.src.stop();
+        streamNodes.osc.stop();
+        streamNodes.lfo.stop();
+      } catch (_) {}
+      streamNodes = null;
+    }
+
+    function playRockHit() {
+      const ctx = resumeAudio();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+
+      // Thud body
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(120, t);
+      osc.frequency.exponentialRampToValueAtTime(40, t + 0.18);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.35, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(t); osc.stop(t + 0.26);
+
+      // Noise crack
+      const noise = ctx.createBufferSource();
+      noise.buffer = makeNoiseBuffer(ctx, 0.2);
+      const nf = ctx.createBiquadFilter();
+      nf.type = 'bandpass';
+      nf.frequency.value = 800;
+      nf.Q.value = 1.2;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.28, t);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+      noise.connect(nf); nf.connect(ng); ng.connect(ctx.destination);
+      noise.start(t); noise.stop(t + 0.16);
+    }
+
+    function playFishSplash() {
+      const ctx = resumeAudio();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+
+      // Rising blip
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(280, t);
+      osc.frequency.exponentialRampToValueAtTime(620, t + 0.12);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.12, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(t); osc.stop(t + 0.22);
+
+      // Splash noise
+      const noise = ctx.createBufferSource();
+      noise.buffer = makeNoiseBuffer(ctx, 0.25);
+      const nf = ctx.createBiquadFilter();
+      nf.type = 'highpass';
+      nf.frequency.value = 1200;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.2, t);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      noise.connect(nf); nf.connect(ng); ng.connect(ctx.destination);
+      noise.start(t); noise.stop(t + 0.24);
+    }
+
+    function playFishEat() {
+      const ctx = resumeAudio();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+
+      // Chomp
+      const osc = ctx.createOscillator();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(180, t);
+      osc.frequency.exponentialRampToValueAtTime(90, t + 0.08);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.14, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(t); osc.stop(t + 0.13);
+
+      // Happy blip
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(520, t + 0.06);
+      osc2.frequency.exponentialRampToValueAtTime(780, t + 0.18);
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0.1, t + 0.06);
+      g2.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      osc2.connect(g2); g2.connect(ctx.destination);
+      osc2.start(t + 0.06); osc2.stop(t + 0.24);
+    }
+
+    function playBump() {
+      const ctx = resumeAudio();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+
+      // Rubber floaty thump
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(160, t);
+      osc.frequency.exponentialRampToValueAtTime(55, t + 0.14);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.32, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(t); osc.stop(t + 0.2);
+
+      // Higher click for contact
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'triangle';
+      osc2.frequency.setValueAtTime(320, t);
+      osc2.frequency.exponentialRampToValueAtTime(140, t + 0.08);
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0.2, t);
+      g2.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+      osc2.connect(g2); g2.connect(ctx.destination);
+      osc2.start(t); osc2.stop(t + 0.11);
+
+      // Soft noise puff
+      const noise = ctx.createBufferSource();
+      noise.buffer = makeNoiseBuffer(ctx, 0.12);
+      const nf = ctx.createBiquadFilter();
+      nf.type = 'bandpass';
+      nf.frequency.value = 600;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.15, t);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+      noise.connect(nf); nf.connect(ng); ng.connect(ctx.destination);
+      noise.start(t); noise.stop(t + 0.12);
+    }
+
+    function playDash() {
+      const ctx = resumeAudio();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+
+      // Strong water whoosh
+      const noise = ctx.createBufferSource();
+      noise.buffer = makeNoiseBuffer(ctx, 0.4);
+      const nf = ctx.createBiquadFilter();
+      nf.type = 'bandpass';
+      nf.frequency.setValueAtTime(1100, t);
+      nf.frequency.exponentialRampToValueAtTime(350, t + 0.35);
+      nf.Q.value = 0.7;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.38, t);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.38);
+      noise.connect(nf); nf.connect(ng); ng.connect(ctx.destination);
+      noise.start(t); noise.stop(t + 0.4);
+
+      // Swoosh tone
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(180, t);
+      osc.frequency.exponentialRampToValueAtTime(520, t + 0.18);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.22, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(t); osc.stop(t + 0.26);
+
+      // Low splash body
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'triangle';
+      osc2.frequency.setValueAtTime(90, t);
+      osc2.frequency.exponentialRampToValueAtTime(40, t + 0.2);
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0.18, t);
+      g2.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      osc2.connect(g2); g2.connect(ctx.destination);
+      osc2.start(t); osc2.stop(t + 0.24);
+    }
+
+    function applyTurn(p, dir) {
+      if (!p || !p.alive) return;
+      p.turnLevel = Math.max(-3, Math.min(3, p.turnLevel + dir));
+      p.turnDecay = 0;
+    }
+
+    function applyVert(p, dir) {
+      // Same multi-tap system as left/right (all modes)
+      if (!p || !p.alive || mode === 'menu') return;
+      p.vertLevel = Math.max(-3, Math.min(3, (p.vertLevel || 0) + dir));
+      p.vertDecay = 0;
+    }
+
+    // Upbeat watery title theme
+    let titleMusicTimer = null;
+    let titleMusicStep = 0;
+    // Bouncy major-key pattern with rests = 0  (C major-ish, higher & brighter)
+    const TITLE_NOTES = [
+      523, 659, 784, 659,  880, 784, 659, 523,
+      587, 698, 880, 698,  1047,880, 698, 587,
+      523, 659, 784, 1047, 880, 784, 659, 0,
+      784, 659, 587, 523,  659, 784, 880, 1047
+    ];
+    // Bass pedal under every other bar for “flow”
+    const TITLE_BASS = [
+      262, 0, 0, 0,  262, 0, 0, 0,
+      294, 0, 0, 0,  294, 0, 0, 0,
+      262, 0, 0, 0,  196, 0, 0, 0,
+      262, 0, 0, 0,  330, 0, 0, 0
+    ];
+
+    function playTitleNote(freq, bassFreq) {
+      const ctx = resumeAudio();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+
+      if (freq) {
+        // Bright plucky lead (watery “plink”)
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.value = freq;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.13, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+
+        // Sparkly high harmonic
+        const oscHi = ctx.createOscillator();
+        oscHi.type = 'sine';
+        oscHi.frequency.value = freq * 2;
+        const gHi = ctx.createGain();
+        gHi.gain.setValueAtTime(0.04, t);
+        gHi.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+
+        osc.connect(g); g.connect(ctx.destination);
+        oscHi.connect(gHi); gHi.connect(ctx.destination);
+        osc.start(t); osc.stop(t + 0.24);
+        oscHi.start(t); oscHi.stop(t + 0.14);
+
+        // Tiny soft splash on stronger notes
+        if (freq >= 784) {
+          const noise = ctx.createBufferSource();
+          noise.buffer = makeNoiseBuffer(ctx, 0.08);
+          const nf = ctx.createBiquadFilter();
+          nf.type = 'highpass';
+          nf.frequency.value = 2000;
+          const ng = ctx.createGain();
+          ng.gain.setValueAtTime(0.04, t);
+          ng.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+          noise.connect(nf); nf.connect(ng); ng.connect(ctx.destination);
+          noise.start(t); noise.stop(t + 0.08);
+        }
+      }
+
+      if (bassFreq) {
+        const bass = ctx.createOscillator();
+        bass.type = 'sine';
+        bass.frequency.value = bassFreq;
+        const bg = ctx.createGain();
+        bg.gain.setValueAtTime(0.09, t);
+        bg.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+        bass.connect(bg); bg.connect(ctx.destination);
+        bass.start(t); bass.stop(t + 0.36);
+      }
+    }
+
+    function startTitleMusic() {
+      if (mode !== 'menu') return;
+      if (titleMusicTimer) return;
+      resumeAudio();
+      titleMusicStep = 0;
+      playTitleNote(TITLE_NOTES[0], TITLE_BASS[0]);
+      titleMusicStep = 1;
+      // Faster, more upbeat tempo
+      titleMusicTimer = setInterval(() => {
+        if (mode !== 'menu') { stopTitleMusic(); return; }
+        const i = titleMusicStep % TITLE_NOTES.length;
+        playTitleNote(TITLE_NOTES[i], TITLE_BASS[i]);
+        titleMusicStep++;
+      }, 160);
+    }
+
+    function stopTitleMusic() {
+      if (titleMusicTimer) {
+        clearInterval(titleMusicTimer);
+        titleMusicTimer = null;
+      }
+    }
+
+    // Browsers block audio until a user gesture — unlock + start title song
+    // on the very first click/key/touch while still on the menu.
+    function unlockAndMaybeTitleMusic() {
+      resumeAudio();
+      if (mode === 'menu') startTitleMusic();
+    }
+    window.addEventListener('pointerdown', unlockAndMaybeTitleMusic, { once: false });
+    window.addEventListener('keydown', unlockAndMaybeTitleMusic, { once: false });
+
+    function goToMenu() {
+      stopStreamAmbience();
+      mode = 'menu';
+      p1 = null;
+      p2 = null;
+      sharedRocks = [];
+      sharedFishes = [];
+      gameTime = 0;
+      canvas.width = SINGLE_W;
+      canvas.height = H;
+      resizeCanvas();
+      startTitleMusic();
+    }
+
+    function createPlayer(id, color, xOffset, halfWidth, startX) {
+      return {
+        id, color,
+        x: startX != null ? startX : (xOffset + halfWidth / 2),
+        y: 560,
+        halfWidth, xOffset,
+        vx: 0, vy: 0, tilt: 0, targetTilt: 0,
+        bobTime: Math.random() * 10,
+        turnLevel: 0, turnDecay: 0,
+        vertLevel: 0, vertDecay: 0,
+        mouthOpen: false, mouthTimer: 0, mouthDuration: 0.55,
+        hp: 3, score: 0, invincibleTimer: 0,
+        alive: true, sinking: false, sinkY: 0, explodeTimer: 0,
+        rocks: [], rockTimer: 1.0 + Math.random() * 0.4,
+        fishes: [], fishTimer: 2.2 + Math.random() * 1.5,
+        particles: [], zzz: [], shake: 0, scrollY: 0,
+        finalScore: 0,
+        scoreSubmitted: false,
+        radius: 42
+      };
+    }
+
+    let p1 = null, p2 = null;
+
+    function startSingle() {
+      stopTitleMusic();
+      mode = 'single';
+      canvas.width = SINGLE_W;
+      canvas.height = H;
+      resizeCanvas();
+      p1 = createPlayer(1, '#FFD93D', 0, SINGLE_W);
+      p2 = null;
+      gameTime = 0;
+      sharedRocks = []; sharedFishes = [];
+      worldScrollY = 0;
+      startStreamAmbience();
+    }
+
+    function startVersus() {
+      stopTitleMusic();
+      mode = 'versus';
+      canvas.width = WIDE_W;
+      canvas.height = H;
+      resizeCanvas();
+      p1 = createPlayer(1, '#FFD93D', 0, SINGLE_W);
+      p2 = createPlayer(2, '#5B9BD5', SINGLE_W, SINGLE_W);
+      gameTime = 0;
+      sharedRocks = []; sharedFishes = [];
+      sharedRockTimer = 1.0; sharedFishTimer = 2.5;
+      worldScrollY = 0;
+      startStreamAmbience();
+    }
+
+    function startShared() {
+      stopTitleMusic();
+      mode = 'shared';
+      canvas.width = WIDE_W;
+      canvas.height = H;
+      resizeCanvas();
+      // Both on same wide river, starting left and right of center
+      p1 = createPlayer(1, '#FFD93D', 0, WIDE_W, WIDE_W * 0.32);
+      p2 = createPlayer(2, '#5B9BD5', 0, WIDE_W, WIDE_W * 0.68);
+      gameTime = 0;
+      sharedRocks = []; sharedFishes = [];
+      sharedRockTimer = 1.0; sharedFishTimer = 2.5;
+      worldScrollY = 0;
+      startStreamAmbience();
+    }
+
+    // ------------------------------------------------------------
+    // Input
+    // ------------------------------------------------------------
+    const keysHeld = {};
+
+    window.addEventListener('keydown', e => {
+      keysHeld[e.code] = true;
+
+      if (mode === 'menu') {
+        resumeAudio();
+        if (!titleMusicTimer) startTitleMusic();
+        if (['ArrowUp','KeyW'].includes(e.code)) {
+          menuSelection = (menuSelection + 3) % 4;
+        }
+        if (['ArrowDown','KeyS'].includes(e.code)) {
+          menuSelection = (menuSelection + 1) % 4;
+        }
+        if (e.code === 'Enter' || e.code === 'Space') {
+          e.preventDefault();
+          if (menuSelection === 0) startSingle();
+          else if (menuSelection === 1) startVersus();
+          else if (menuSelection === 2) startShared();
+          else { mode = 'leaderboard'; }
+        }
+        return;
+      }
+
+      if (mode === 'leaderboard') {
+        if (e.code === 'Escape' || e.code === 'KeyM' || e.code === 'Enter' || e.code === 'Space' || e.code === 'Backspace') {
+          e.preventDefault();
+          goToMenu();
+        }
+        return;
+      }
+
+      // Back to title
+      if (e.code === 'Escape' || e.code === 'KeyM') {
+        goToMenu();
+        return;
+      }
+
+      if (e.code === 'KeyR') {
+        if (mode === 'single') startSingle();
+        else if (mode === 'versus') startVersus();
+        else if (mode === 'shared') startShared();
+        return;
+      }
+
+      if (p1 && p1.alive) {
+        if (e.code === 'KeyA') applyTurn(p1, -1);
+        if (e.code === 'KeyD') applyTurn(p1, 1);
+        if (e.code === 'Space') { e.preventDefault(); openMouth(p1); }
+        if (e.code === 'KeyW') applyVert(p1, -1);
+        if (e.code === 'KeyS') applyVert(p1, 1);
+      }
+      if (p2 && p2.alive) {
+        if (e.code === 'ArrowLeft') applyTurn(p2, -1);
+        if (e.code === 'ArrowRight') applyTurn(p2, 1);
+        if (e.code === 'Enter') { e.preventDefault(); openMouth(p2); }
+        if (e.code === 'ArrowUp') applyVert(p2, -1);
+        if (e.code === 'ArrowDown') applyVert(p2, 1);
+      }
+
+      // Prevent page scroll when using movement keys
+      if (mode !== 'menu' && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) {
+        e.preventDefault();
+      }
+    });
+
+    window.addEventListener('keyup', e => {
+      keysHeld[e.code] = false;
+    });
+
+    function getPos(e) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+      return { x: (clientX - rect.left) * scaleX, y: (clientY - rect.top) * scaleY };
+    }
+
+    function handlePointer(e) {
+      const pos = getPos(e);
+      if (mode === 'menu') {
+        resumeAudio();
+        if (!titleMusicTimer) startTitleMusic();
+        // Only start a mode if the click is actually on a button
+        // Buttons: centered, y = 250 + i*78, height 56 (from y-28 to y+28), width 300
+        const btnW = 300, btnH = 56;
+        const btnX = SINGLE_W / 2 - btnW / 2;
+        for (let i = 0; i < 4; i++) {
+          const cy = 230 + i * 70;
+          const top = cy - 26, bottom = cy + 26;
+          if (pos.x >= btnX && pos.x <= btnX + btnW && pos.y >= top && pos.y <= bottom) {
+            menuSelection = i;
+            if (i === 0) startSingle();
+            else if (i === 1) startVersus();
+            else if (i === 2) startShared();
+            else { mode = 'leaderboard'; }
+            break;
+          }
+        }
+        return;
+      }
+      if (mode === 'leaderboard') {
+        goToMenu();
+        return;
+      }
+      // Game over / result: top half = restart, bottom = menu
+      if (mode === 'single' && p1 && !p1.alive) {
+        if (pos.y > H * 0.6) goToMenu();
+        else startSingle();
+        return;
+      }
+      if ((mode === 'versus' || mode === 'shared') && p1 && p2 && !p1.alive && !p2.alive) {
+        if (pos.y > H * 0.6) goToMenu();
+        else if (mode === 'versus') startVersus();
+        else startShared();
+        return;
+      }
+      // Shared battle: one player left – result showing
+      if (mode === 'shared' && p1 && p2 && (!p1.alive || !p2.alive) && !(p1.alive && p2.alive)) {
+        if (!p1.alive || !p2.alive) {
+          if (pos.y > H * 0.6) goToMenu();
+          else startShared();
+          return;
+        }
+      }
+      if (mode === 'single' && p1) {
+        if (!p1.alive) { startSingle(); return; }
+        // Tap relative to the duck:
+        //   near duck → mouth
+        //   above → up, below → down
+        //   left → left, right → right
+        // (whichever axis is stronger wins)
+        const dx = pos.x - p1.x;
+        const dy = pos.y - p1.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < 55) {
+          openMouth(p1);
+        } else if (Math.abs(dy) >= Math.abs(dx)) {
+          applyVert(p1, dy < 0 ? -1 : 1);
+        } else {
+          applyTurn(p1, dx < 0 ? -1 : 1);
+        }
+      }
+    }
+    canvas.addEventListener('mousedown', handlePointer);
+    canvas.addEventListener('touchstart', e => { e.preventDefault(); handlePointer(e); }, { passive: false });
+
+    // Mobile virtual pad layout (canvas coords, single 420-wide)
+    function mobilePadLayout() {
+      const s = 56;
+      const padY = H - 150;
+      const leftX = 28;
+      const rightX = SINGLE_W - 28 - s;
+      return {
+        up:    { x: leftX + s + 8, y: padY, w: s, h: s },
+        left:  { x: leftX, y: padY + s + 6, w: s, h: s },
+        down:  { x: leftX + s + 8, y: padY + 2 * (s + 6), w: s, h: s },
+        right: { x: leftX + 2 * (s + 8), y: padY + s + 6, w: s, h: s },
+        mouth: { x: rightX - 10, y: padY + s, w: s + 20, h: s + 20 }
+      };
+    }
+
+    function hitMobileControl(x, y) {
+      if (mode !== 'single') return null;
+      const p = mobilePadLayout();
+      for (const [name, r] of Object.entries(p)) {
+        if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return name;
+      }
+      return null;
+    }
+
+    function drawMobileControls() {
+      if (mode !== 'single' || !p1 || !p1.alive) return;
+      const pad = mobilePadLayout();
+      const labels = { up: '↑', down: '↓', left: '←', right: '→', mouth: '👄' };
+      for (const [name, r] of Object.entries(pad)) {
+        ctx.fillStyle = name === 'mouth' ? 'rgba(255, 213, 74, 0.35)' : 'rgba(255,255,255,0.18)';
+        ctx.strokeStyle = name === 'mouth' ? 'rgba(255, 213, 74, 0.8)' : 'rgba(255,255,255,0.45)';
+        ctx.lineWidth = 2;
+        const rad = 12;
+        ctx.beginPath();
+        ctx.moveTo(r.x + rad, r.y);
+        ctx.arcTo(r.x + r.w, r.y, r.x + r.w, r.y + r.h, rad);
+        ctx.arcTo(r.x + r.w, r.y + r.h, r.x, r.y + r.h, rad);
+        ctx.arcTo(r.x, r.y + r.h, r.x, r.y, rad);
+        ctx.arcTo(r.x, r.y, r.x + r.w, r.y, rad);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.font = name === 'mouth' ? '22px system-ui' : 'bold 24px system-ui';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(labels[name], r.x + r.w / 2, r.y + r.h / 2 + 1);
+      }
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+    }
+
+    function openMouth(p) {
+      if (!p || !p.alive || p.sinking) return;
+      p.mouthOpen = true;
+      p.mouthTimer = p.mouthDuration;
+    }
+
+    // ------------------------------------------------------------
+    // Spawning
+    // ------------------------------------------------------------
+    function spawnSharedRock(forSharedWorld) {
+      const r = 18 + Math.random() * 28;
+      // Rocks approach from upstream (top) as you float downstream (5% slower)
+      const vy = 161.5 + Math.random() * 76 + gameTime * 3.8;
+      const rot = Math.random() * Math.PI * 2;
+      const rotSpeed = (Math.random() - 0.5) * 2.5;
+      // Spawn just above / at the horizon so they come AT you
+      const y = -30 - Math.random() * 50;
+
+      if (forSharedWorld) {
+        const x = 60 + Math.random() * (WIDE_W - 120);
+        sharedRocks.push({ x, localX: x, y, r, vy, rot, rotSpeed, world: true });
+      } else {
+        const localX = 40 + Math.random() * (SINGLE_W - 80);
+        sharedRocks.push({ localX, y, r, vy, rot, rotSpeed, world: false });
+      }
+    }
+
+    function spawnSharedFish(forSharedWorld) {
+      const startY = 560 - 160 - Math.random() * 100;
+      const r = 13;
+      playFishSplash();
+
+      if (forSharedWorld) {
+        const x = 80 + Math.random() * (WIDE_W - 160);
+        const center = WIDE_W / 2;
+        const vx = (center - x) * 0.15 + (Math.random() - 0.5) * 40;
+        sharedFishes.push({
+          x, localX: x, y: startY, vx, vy: -200 - Math.random()*70,
+          gravity: 400, r, life: 0, maxLife: 2.6, caughtBy: {}, world: true
+        });
+      } else {
+        const localX = 50 + Math.random() * (SINGLE_W - 100);
+        const center = SINGLE_W / 2;
+        const vx = (center - localX) * 0.3 + (Math.random() - 0.5) * 30;
+        sharedFishes.push({
+          localX, y: startY, vx, vy: -200 - Math.random()*70,
+          gravity: 400, r, life: 0, maxLife: 2.6, caughtBy: {}, world: false
+        });
+      }
+    }
+
+    function addSplash(p, x, y, count=8, speed=80) {
+      for (let i=0;i<count;i++) {
+        const a = Math.random()*Math.PI*2, sp = speed*(0.4+Math.random()*0.7);
+        p.particles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-30,life:0,maxLife:0.45+Math.random()*0.4,size:2+Math.random()*3.5,color:'rgba(200,240,255,'});
+      }
+    }
+    function addHeal(p, x, y) {
+      for (let i=0;i<10;i++) {
+        const a = Math.random()*Math.PI*2, sp = 35+Math.random()*60;
+        p.particles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-25,life:0,maxLife:0.55+Math.random()*0.3,size:2.5+Math.random()*3.5,color:'rgba(100,255,140,'});
+      }
+    }
+    function addExplosion(p, x, y) {
+      for (let i=0;i<24;i++) {
+        const a = Math.random()*Math.PI*2, sp = 70+Math.random()*140;
+        p.particles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-25,life:0,maxLife:0.65+Math.random()*0.5,size:3+Math.random()*5,color:Math.random()>0.5?'rgba(255,180,50,':'rgba(255,80,40,'});
+      }
+    }
+    function addBumpSparks(x, y) {
+      // neutral sparks at collision point (attach to both players lightly)
+      for (const p of [p1, p2]) {
+        if (!p) continue;
+        for (let i=0;i<6;i++) {
+          const a = Math.random()*Math.PI*2, sp = 50+Math.random()*80;
+          p.particles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-20,life:0,maxLife:0.35+Math.random()*0.25,size:2+Math.random()*3,color:'rgba(255,255,200,'});
+        }
+      }
+    }
+
+    function hitRock(p, rx, ry) {
+      p.hp -= 1;
+      p.invincibleTimer = 1.0;
+      p.shake = 12;
+      addSplash(p, rx, ry, 14, 110);
+      playRockHit();
+      if (p.hp <= 0) {
+        p.explodeTimer = 0.85;
+        addExplosion(p, p.x, p.y);
+        p.sinking = true;
+        p.sinkY = 0;
+        p.finalScore = p.score;
+        if (mode === 'single' && !p.scoreSubmitted) {
+          p.scoreSubmitted = true;
+          submitScore(p.finalScore, 'Single');
+        }
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Player–player collision (shared mode)
+    // ------------------------------------------------------------
+    function resolvePlayerCollision() {
+      if (mode !== 'shared' || !p1 || !p2) return;
+      if (!p1.alive || !p2.alive || p1.sinking || p2.sinking) return;
+
+      const dx = p2.x - p1.x;
+      const dy = p2.y - p1.y;
+      const dist = Math.sqrt(dx*dx + dy*dy) || 0.01;
+      const minDist = p1.radius + p2.radius;
+
+      if (dist < minDist) {
+        const nx = dx / dist;
+        // Strong separation so they don't stick together
+        const separate = (minDist - dist) * 0.9 + 28;
+        p1.x -= nx * separate;
+        p2.x += nx * separate;
+
+        // Strong knockback velocity
+        const relVx = p2.vx - p1.vx;
+        const impact = Math.abs(relVx * nx);
+        const bounce = 320 + impact * 0.7 + 80;
+
+        p1.vx -= nx * bounce * 0.65;
+        p2.vx += nx * bounce * 0.65;
+
+        // Extra outward impulse so they fly apart
+        p1.vx -= nx * 140;
+        p2.vx += nx * 140;
+
+        p1.tilt -= nx * 0.4;
+        p2.tilt += nx * 0.4;
+
+        p1.shake = Math.max(p1.shake, 10);
+        p2.shake = Math.max(p2.shake, 10);
+
+        addBumpSparks((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+        playBump();
+
+        const margin = 55;
+        p1.x = Math.max(margin, Math.min(WIDE_W - margin, p1.x));
+        p2.x = Math.max(margin, Math.min(WIDE_W - margin, p2.x));
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Update player
+    // ------------------------------------------------------------
+    function updatePlayer(p, dt) {
+      if (p.alive && !p.sinking) {
+        p.score = Math.floor(gameTime * 12);
+      } else if (p.finalScore === 0 && (p.sinking || !p.alive)) {
+        p.finalScore = p.score;
+      }
+
+      if (mode !== 'shared') {
+        const scrollSpeed = 130 + Math.min(150, gameTime * 3.2);
+        p.scrollY += scrollSpeed * dt;
+      }
+
+      if (!p.alive) {
+        if (p.sinking) {
+          p.sinkY += 85 * dt;
+          p.tilt += 0.7 * dt;
+          if (p.sinkY > H + 90) p.alive = false;
+        }
+        for (let i = p.particles.length-1; i>=0; i--) {
+          const pt = p.particles[i];
+          pt.life += dt; pt.x += pt.vx*dt; pt.y += pt.vy*dt; pt.vy += 130*dt;
+          if (pt.life >= pt.maxLife) p.particles.splice(i,1);
+        }
+        if (p.shake > 0) p.shake -= 40*dt;
+        return;
+      }
+
+      // Steering (horizontal)
+      p.vx += p.turnLevel * 170 * dt;
+      p.vx *= 0.91;
+      p.x += p.vx * dt;
+
+      const margin = 55;
+      const minX = p.xOffset + margin;
+      const maxX = p.xOffset + p.halfWidth - margin;
+      p.x = Math.max(minX, Math.min(maxX, p.x));
+
+      // Vertical steering (same multi-tap as left/right) — all modes
+      p.vy += (p.vertLevel || 0) * 170 * dt;
+      p.vy *= 0.91;
+      p.y += p.vy * dt;
+      const minY = H * 0.28;
+      const maxY = H - 70;
+      p.y = Math.max(minY, Math.min(maxY, p.y));
+
+      p.vertDecay = (p.vertDecay || 0) + dt;
+      if (p.vertDecay > 0.85 && p.vertLevel !== 0) {
+        p.vertLevel = p.vertLevel > 0 ? Math.max(0, p.vertLevel - 1) : Math.min(0, p.vertLevel + 1);
+        p.vertDecay = 0.35;
+      }
+
+      p.targetTilt = p.turnLevel * 0.17 + p.vx * 0.0014;
+      p.tilt += (p.targetTilt - p.tilt) * 8 * dt;
+      p.turnDecay += dt;
+      if (p.turnDecay > 0.85 && p.turnLevel !== 0) {
+        p.turnLevel = p.turnLevel > 0 ? Math.max(0, p.turnLevel-1) : Math.min(0, p.turnLevel+1);
+        p.turnDecay = 0.35;
+      }
+      p.bobTime += dt;
+
+      if (p.mouthOpen) {
+        p.mouthTimer -= dt;
+        if (p.mouthTimer <= 0) p.mouthOpen = false;
+      }
+      if (p.invincibleTimer > 0) p.invincibleTimer -= dt;
+
+      // Single-player own obstacles
+      if (mode === 'single') {
+        p.rockTimer -= dt;
+        if (p.rockTimer <= 0 && !p.sinking) {
+          const r = 18 + Math.random()*28;
+          p.rocks.push({
+            x: 40 + Math.random()*(SINGLE_W-80),
+            y: -30 - Math.random()*50, r,
+            vy: 161.5+Math.random()*76+gameTime*3.8,
+            rot: Math.random()*Math.PI*2, rotSpeed: (Math.random()-0.5)*2.5
+          });
+          p.rockTimer = Math.max(0.5, 1.3 - gameTime*0.016) + Math.random()*0.45;
+        }
+        for (let i = p.rocks.length-1; i>=0; i--) {
+          const r = p.rocks[i];
+          r.y += r.vy * dt; r.rot += r.rotSpeed * dt;
+          if (!p.sinking && p.invincibleTimer <= 0) {
+            const dx = r.x - p.x, dy = r.y - (p.y+8);
+            if (dx*dx + dy*dy < (r.r+36)*(r.r+36)) {
+              hitRock(p, r.x, r.y);
+              p.rocks.splice(i,1);
+              continue;
+            }
+          }
+          if (r.y > H+70) p.rocks.splice(i,1);
+        }
+
+        p.fishTimer -= dt;
+        if (p.fishTimer <= 0 && !p.sinking) {
+          const sx = 50 + Math.random()*(SINGLE_W-100);
+          playFishSplash();
+          p.fishes.push({
+            x: sx, y: p.y-160-Math.random()*100,
+            vx: (p.x-sx)*0.3+(Math.random()-0.5)*30,
+            vy: -200-Math.random()*70, gravity:400, r:13,
+            caught:false, life:0, maxLife:2.6
+          });
+          p.fishTimer = 2.6 + Math.random()*2.4;
+        }
+        for (let i = p.fishes.length-1; i>=0; i--) {
+          const f = p.fishes[i];
+          if (f.caught) { p.fishes.splice(i,1); continue; }
+          f.life += dt; f.vy += f.gravity*dt; f.x += f.vx*dt; f.y += f.vy*dt;
+          if (p.mouthOpen && !p.sinking) {
+            const dx = f.x-p.x, dy = f.y-(p.y-6);
+            if (dx*dx + dy*dy < 40*40) {
+              f.caught = true;
+              if (p.hp < 3) p.hp++;
+              addHeal(p, p.x, p.y-6);
+              p.score += 50;
+              playFishEat();
+              continue;
+            }
+          }
+          if (f.life > f.maxLife || f.y > H+50) p.fishes.splice(i,1);
+        }
+      }
+
+      if (!p.sinking && Math.random() < 0.3) {
+        addSplash(p, p.x+(Math.random()-0.5)*35, p.y+28, 2, 45);
+      }
+
+      for (let i = p.particles.length-1; i>=0; i--) {
+        const pt = p.particles[i];
+        pt.life += dt; pt.x += pt.vx*dt; pt.y += pt.vy*dt; pt.vy += 130*dt;
+        if (pt.life >= pt.maxLife) p.particles.splice(i,1);
+      }
+
+      if (!p.sinking && !p.mouthOpen && Math.random() < 0.02) {
+        p.zzz.push({
+          x: p.x+18+Math.random()*10, y: p.y-48,
+          life:0, maxLife:1.4+Math.random()*0.4,
+          vy:-25-Math.random()*12, vx:4+Math.random()*9
+        });
+      }
+      for (let i = p.zzz.length-1; i>=0; i--) {
+        const z = p.zzz[i];
+        z.life += dt; z.y += z.vy*dt; z.x += z.vx*dt;
+        if (z.life >= z.maxLife) p.zzz.splice(i,1);
+      }
+      if (p.shake > 0) p.shake -= 40*dt;
+
+      if (p.explodeTimer > 0) p.explodeTimer -= dt;
+      if (p.sinking) {
+        p.sinkY += 85 * dt;
+        p.tilt += 0.7 * dt;
+        if (p.sinkY > H + 90) p.alive = false;
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Shared obstacles (versus + shared)
+    // ------------------------------------------------------------
+    function updateShared(dt) {
+      if (mode !== 'versus' && mode !== 'shared') return;
+
+      const isWorld = mode === 'shared';
+
+      sharedRockTimer -= dt;
+      if (sharedRockTimer <= 0) {
+        spawnSharedRock(isWorld);
+        sharedRockTimer = Math.max(0.5, 1.25 - gameTime*0.016) + Math.random()*0.45;
+      }
+      sharedFishTimer -= dt;
+      if (sharedFishTimer <= 0) {
+        spawnSharedFish(isWorld);
+        sharedFishTimer = 2.5 + Math.random()*2.3;
+      }
+
+      // Rocks
+      for (let i = sharedRocks.length-1; i>=0; i--) {
+        const r = sharedRocks[i];
+        r.y += r.vy * dt;
+        r.rot += r.rotSpeed * dt;
+        if (r.world) r.x += 0; // already world x
+        if (r.y > H + 70) { sharedRocks.splice(i,1); continue; }
+
+        for (const p of [p1, p2]) {
+          if (!p || !p.alive || p.sinking || p.invincibleTimer > 0) continue;
+          const worldX = r.world ? r.x : (p.xOffset + r.localX);
+          const dx = worldX - p.x, dy = r.y - (p.y + 8);
+          if (dx*dx + dy*dy < (r.r+36)*(r.r+36)) {
+            hitRock(p, worldX, r.y);
+          }
+        }
+      }
+
+      // Fish
+      for (let i = sharedFishes.length-1; i>=0; i--) {
+        const f = sharedFishes[i];
+        f.life += dt;
+        f.vy += f.gravity * dt;
+        if (f.world) {
+          f.x += f.vx * dt;
+        } else {
+          f.localX += f.vx * dt;
+        }
+        f.y += f.vy * dt;
+
+        for (const p of [p1, p2]) {
+          if (!p || !p.alive || p.sinking) continue;
+          if (f.caughtBy[p.id]) continue;
+          if (p.mouthOpen) {
+            const worldX = f.world ? f.x : (p.xOffset + f.localX);
+            const dx = worldX - p.x, dy = f.y - (p.y - 6);
+            if (dx*dx + dy*dy < 40*40) {
+              f.caughtBy[p.id] = true;
+              if (p.hp < 3) p.hp++;
+              addHeal(p, p.x, p.y-6);
+              p.score += 50;
+              playFishEat();
+            }
+          }
+        }
+        if (f.life > f.maxLife || f.y > H + 50) sharedFishes.splice(i,1);
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Drawing helpers
+    // ------------------------------------------------------------
+    function shadeColor(hex, percent) {
+      const num = parseInt(hex.slice(1), 16);
+      const r = Math.min(255, Math.max(0, (num>>16)+percent));
+      const g = Math.min(255, Math.max(0, ((num>>8)&0xFF)+percent));
+      const b = Math.min(255, Math.max(0, (num&0xFF)+percent));
+      return `rgb(${r},${g},${b})`;
+    }
+
+    function drawBackgroundFull(scrollY, x0, w) {
+      const skyH = H * 0.20;
+      const t = scrollY * 0.01;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x0, 0, w, H);
+      ctx.clip();
+
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, skyH);
+      skyGrad.addColorStop(0, '#4A90C8');
+      skyGrad.addColorStop(0.45, '#7EB8DC');
+      skyGrad.addColorStop(1, '#B8DFF0');
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(x0, 0, w, skyH);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.18)';
+      for (let i = 0; i < 6; i++) {
+        const cx = x0 + ((i * 110 + scrollY * 0.08) % (w + 80)) - 40;
+        const cy = 18 + (i % 3) * 22 + Math.sin(t + i) * 4;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, 38 + (i % 3) * 10, 12 + (i % 2) * 4, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(cx + 22, cy + 2, 28, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const farOff = scrollY * 0.18;
+      ctx.fillStyle = '#2d4a3a';
+      ctx.beginPath();
+      ctx.moveTo(x0, skyH - 8);
+      for (let y = 0; y <= H + 40; y += 22) {
+        const wig = Math.sin((y + farOff) * 0.022) * 22 + 28 + Math.sin((y + farOff) * 0.05) * 8;
+        ctx.lineTo(x0 + wig, skyH + y);
+      }
+      ctx.lineTo(x0, H); ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x0 + w, skyH - 8);
+      for (let y = 0; y <= H + 40; y += 22) {
+        const wig = Math.sin((y + farOff + 60) * 0.022) * 22 + 28 + Math.sin((y + farOff) * 0.05) * 8;
+        ctx.lineTo(x0 + w - wig, skyH + y);
+      }
+      ctx.lineTo(x0 + w, H); ctx.closePath(); ctx.fill();
+
+      const nearOff = scrollY * 0.42;
+      ctx.fillStyle = '#1e3328';
+      ctx.beginPath();
+      ctx.moveTo(x0, skyH + 20);
+      for (let y = 0; y <= H + 40; y += 18) {
+        const wig = Math.sin((y + nearOff) * 0.035) * 14 + 16 + Math.sin((y + nearOff) * 0.08) * 5;
+        ctx.lineTo(x0 + wig, skyH + 20 + y);
+      }
+      ctx.lineTo(x0, H); ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x0 + w, skyH + 20);
+      for (let y = 0; y <= H + 40; y += 18) {
+        const wig = Math.sin((y + nearOff + 40) * 0.035) * 14 + 16 + Math.sin((y + nearOff) * 0.08) * 5;
+        ctx.lineTo(x0 + w - wig, skyH + 20 + y);
+      }
+      ctx.lineTo(x0 + w, H); ctx.closePath(); ctx.fill();
+
+      // Water body – deeper toward bottom (you're looking downstream)
+      const waterGrad = ctx.createLinearGradient(0, skyH, 0, H);
+      waterGrad.addColorStop(0, '#4ab0d4');
+      waterGrad.addColorStop(0.2, '#2f8fb8');
+      waterGrad.addColorStop(0.5, '#1a6a90');
+      waterGrad.addColorStop(1, '#0a2e45');
+      ctx.fillStyle = waterGrad;
+      ctx.fillRect(x0, skyH, w, H - skyH);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x0, skyH, w, H - skyH);
+      ctx.clip();
+
+      const waterH = H - skyH;
+
+      // === FLOWING CURRENT STREAKS (main downstream feel) ===
+      // Lines that rush from top → bottom, denser and faster near camera
+      for (let i = 0; i < 22; i++) {
+        const frac = i / 22;
+        // perspective: lines pack tighter toward bottom
+        const yBase = skyH + waterH * (0.05 + frac * frac * 0.95);
+        const flowSpeed = 1.2 + frac * 2.8;
+        // continuous downward scroll
+        const y = skyH + ((yBase - skyH + scrollY * flowSpeed * 0.55) % (waterH + 40));
+        const amp = 1.5 + frac * 5;
+        const alpha = 0.06 + frac * 0.22;
+        ctx.strokeStyle = `rgba(190, 235, 255, ${alpha})`;
+        ctx.lineWidth = 1 + frac * 1.8;
+        ctx.beginPath();
+        for (let x = 0; x <= w; x += 5) {
+          const wave = Math.sin(x * 0.03 + scrollY * 0.015 + i) * amp
+                     + Math.sin(x * 0.011 + i * 0.5) * amp * 0.35;
+          if (x === 0) ctx.moveTo(x0 + x, y + wave);
+          else ctx.lineTo(x0 + x, y + wave);
+        }
+        ctx.stroke();
+      }
+
+      // === V-shaped current channels (river flowing toward you) ===
+      ctx.strokeStyle = 'rgba(160, 220, 255, 0.14)';
+      ctx.lineWidth = 2;
+      for (let lane = -3; lane <= 3; lane++) {
+        if (lane === 0) continue;
+        const mid = x0 + w / 2;
+        ctx.beginPath();
+        for (let yy = 0; yy < waterH; yy += 8) {
+          const frac = yy / waterH;
+          // lanes spread out as they approach camera
+          const spread = lane * (18 + frac * 55);
+          const sway = Math.sin(scrollY * 0.02 + yy * 0.02 + lane) * (4 + frac * 8);
+          const x = mid + spread + sway;
+          const y = skyH + yy;
+          if (yy === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+
+      // === Fast surface ripples rushing toward bottom ===
+      for (let i = 0; i < 10; i++) {
+        const speed = 2.5 + (i % 3) * 0.8;
+        const y = skyH + ((scrollY * speed + i * 55) % (waterH + 30));
+        const phase = scrollY * 0.05 + i;
+        ctx.strokeStyle = `rgba(230, 250, 255, ${0.12 + (i % 3) * 0.06})`;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        for (let x = 0; x <= w; x += 4) {
+          const wave = Math.sin(x * 0.07 + phase) * 3.2
+                     + Math.sin(x * 0.025 + phase * 0.6) * 1.8;
+          if (x === 0) ctx.moveTo(x0 + x, y + wave);
+          else ctx.lineTo(x0 + x, y + wave);
+        }
+        ctx.stroke();
+      }
+
+      // Horizon foam (where stream meets distance)
+      const foamGrad = ctx.createLinearGradient(0, skyH, 0, skyH + 36);
+      foamGrad.addColorStop(0, 'rgba(210, 245, 255, 0.4)');
+      foamGrad.addColorStop(0.4, 'rgba(170, 225, 255, 0.15)');
+      foamGrad.addColorStop(1, 'rgba(170, 225, 255, 0)');
+      ctx.fillStyle = foamGrad;
+      ctx.fillRect(x0, skyH, w, 36);
+
+      // Whitewater flecks flowing downstream
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      for (let i = 0; i < 18; i++) {
+        const sx = x0 + ((i * 73 + scrollY * 0.15) % w);
+        const speed = 1.8 + (i % 4) * 0.5;
+        const sy = skyH + 20 + ((scrollY * speed + i * 47) % (waterH - 30));
+        const twinkle = 0.35 + 0.65 * Math.abs(Math.sin(t * 4 + i * 1.3));
+        ctx.globalAlpha = twinkle * 0.55;
+        ctx.beginPath();
+        ctx.ellipse(sx, sy, 2.2 + (i % 3), 1.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // Soft shadow under player depth (near bottom feels closer)
+      const depthGrad = ctx.createLinearGradient(0, H * 0.55, 0, H);
+      depthGrad.addColorStop(0, 'rgba(0,20,40,0)');
+      depthGrad.addColorStop(1, 'rgba(0,15,30,0.25)');
+      ctx.fillStyle = depthGrad;
+      ctx.fillRect(x0, H * 0.55, w, H * 0.45);
+
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawBackground(p) {
+      drawBackgroundFull(p.scrollY, p.xOffset, p.halfWidth);
+    }
+
+    function drawRockAt(x, y, r, rot) {
+      ctx.save();
+      ctx.translate(x, y); ctx.rotate(rot);
+      ctx.fillStyle = '#555';
+      ctx.beginPath();
+      ctx.moveTo(0, -r);
+      ctx.quadraticCurveTo(r*1.1, -r*0.3, r*0.9, r*0.3);
+      ctx.quadraticCurveTo(r*0.2, r*1.1, -r*0.5, r*0.8);
+      ctx.quadraticCurveTo(-r*1.15, r*0.1, -r*0.6, -r*0.5);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#777';
+      ctx.beginPath(); ctx.ellipse(-r*0.2, -r*0.25, r*0.3, r*0.2, -0.4, 0, Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+
+    function drawFishAt(x, y, vx, vy, r) {
+      ctx.save();
+      ctx.translate(x, y); ctx.rotate(Math.atan2(vy, vx));
+      ctx.fillStyle = '#FF8C42';
+      ctx.beginPath(); ctx.ellipse(0,0,r+3,r*0.65,0,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(-r,0); ctx.lineTo(-r-10,-7); ctx.lineTo(-r-10,7); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(r*0.35,-2.5,3,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(r*0.5,-2.5,1.5,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+
+    function drawPlayer(p) {
+      if (!p.alive && p.sinkY > H+60) return;
+      const bob = Math.sin(p.bobTime*2.8)*3.5;
+      const px = p.x, py = p.y + bob + (p.sinking ? p.sinkY : 0);
+
+      // Wake / downstream trail behind floaty (drawn in world space)
+      if (p.alive && !p.sinking) {
+        ctx.save();
+        for (let i = 0; i < 5; i++) {
+          const a = 0.18 - i * 0.03;
+          const wy = py + 28 + i * 11 + Math.sin(p.bobTime * 3 + i) * 2;
+          const ww = 28 + i * 10;
+          ctx.fillStyle = `rgba(200,235,255,${a})`;
+          ctx.beginPath();
+          ctx.ellipse(px + Math.sin(p.bobTime * 2 + i) * 3, wy, ww, 5 + i * 0.8, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      ctx.save();
+      if (p.shake > 0) ctx.translate((Math.random()-0.5)*p.shake, (Math.random()-0.5)*p.shake);
+      ctx.translate(px, py); ctx.rotate(p.tilt);
+
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.ellipse(0,12,46,26,0,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = shadeColor(p.color,-30); ctx.lineWidth=3; ctx.stroke();
+      ctx.fillStyle = '#2a7ea3';
+      ctx.beginPath(); ctx.ellipse(0,12,24,14,0,0,Math.PI*2); ctx.fill();
+
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.ellipse(0,-8,20,16,0,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = shadeColor(p.color,-30); ctx.lineWidth=2; ctx.stroke();
+      ctx.fillStyle = '#2C1810';
+      ctx.beginPath(); ctx.arc(-7,-12,3.2,0,Math.PI*2); ctx.arc(7,-12,3.2,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#FF9F1C';
+      ctx.beginPath(); ctx.moveTo(0,-4); ctx.lineTo(-6,3); ctx.lineTo(6,3); ctx.closePath(); ctx.fill();
+
+      ctx.fillStyle = '#FFD54A';
+      ctx.beginPath(); ctx.ellipse(0,8,20,16,0,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = '#E6A800'; ctx.lineWidth=1.6; ctx.stroke();
+      ctx.fillStyle = '#FFD54A';
+      ctx.beginPath(); ctx.arc(0,-15,22,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = '#E6A800'; ctx.lineWidth=1.8; ctx.stroke();
+
+      ctx.fillStyle = '#2C1810';
+      ctx.beginPath(); ctx.moveTo(0,-36); ctx.quadraticCurveTo(-2.5,-45,0,-50); ctx.quadraticCurveTo(2.5,-45,0,-36); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(-8,-34); ctx.quadraticCurveTo(-12,-42,-10,-47); ctx.quadraticCurveTo(-5,-41,-8,-34); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(8,-34); ctx.quadraticCurveTo(12,-42,10,-47); ctx.quadraticCurveTo(5,-41,8,-34); ctx.fill();
+      ctx.fillStyle = '#E74C3C';
+      ctx.beginPath(); ctx.arc(-7,-33,2.3,0,Math.PI*2); ctx.arc(0,-35,2.5,0,Math.PI*2); ctx.arc(7,-33,2.3,0,Math.PI*2); ctx.fill();
+
+      ctx.strokeStyle = '#2C1810'; ctx.lineWidth=2.3; ctx.lineCap='round';
+      if (p.mouthOpen) {
+        ctx.beginPath(); ctx.arc(-9,-17,4,0.15*Math.PI,0.85*Math.PI); ctx.stroke();
+        ctx.beginPath(); ctx.arc(9,-17,4,0.15*Math.PI,0.85*Math.PI); ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(-12,-17); ctx.quadraticCurveTo(-8,-13,-4,-17);
+        ctx.moveTo(4,-17); ctx.quadraticCurveTo(8,-13,12,-17); ctx.stroke();
+      }
+
+      ctx.fillStyle = '#FFE8A0'; ctx.strokeStyle = '#E6B85C'; ctx.lineWidth=1.1;
+      if (p.mouthOpen) {
+        ctx.beginPath(); ctx.ellipse(0,-8,11,4.5,0,Math.PI,Math.PI*2); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(0,0,10,6,0,0,Math.PI); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#C0392B';
+        ctx.beginPath(); ctx.ellipse(0,-3,7,3.5,0,0,Math.PI*2); ctx.fill();
+      } else {
+        ctx.beginPath(); ctx.ellipse(0,-6,10,6,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#D4A84B';
+        ctx.beginPath(); ctx.moveTo(-7,-6); ctx.lineTo(7,-6); ctx.stroke();
+      }
+      ctx.fillStyle = '#FFD54A';
+      ctx.beginPath(); ctx.ellipse(-20,3,6,4.5,-0.5,0,Math.PI*2); ctx.ellipse(20,3,6,4.5,0.5,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+
+    function drawUI(p, sharedLayout) {
+      const displayScore = (p.alive && !p.sinking) ? p.score : (p.finalScore || p.score);
+      // In shared mode, put P1 UI on left, P2 on right
+      let hx = 14, sx = 12;
+      if (sharedLayout) {
+        if (p.id === 2) {
+          hx = WIDE_W - 14 - 3*28;
+          sx = WIDE_W - 12;
+        }
+      } else {
+        hx = p.xOffset + 14;
+        sx = p.xOffset + 12;
+      }
+
+      for (let i=0; i<3; i++) {
+        const filled = i < p.hp;
+        ctx.save();
+        ctx.translate(hx + i*28, 26);
+        ctx.beginPath(); ctx.moveTo(0,3);
+        ctx.bezierCurveTo(-7,-5,-14,1,0,14); ctx.bezierCurveTo(14,1,7,-5,0,3);
+        ctx.fillStyle = filled ? '#FF4D6A' : 'rgba(255,255,255,0.18)'; ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.font = 'bold 16px system-ui';
+      if (sharedLayout && p.id === 2) {
+        ctx.textAlign = 'right';
+        ctx.fillText(String(displayScore).padStart(5,'0'), WIDE_W - 12, 30);
+        ctx.fillStyle = p.color;
+        ctx.font = 'bold 13px system-ui';
+        ctx.fillText('P2  (←→↑↓ Enter)', WIDE_W - 12, 52);
+      } else if (sharedLayout) {
+        ctx.textAlign = 'left';
+        ctx.fillText(String(displayScore).padStart(5,'0'), 12 + 3*28 + 8, 30);
+        ctx.fillStyle = p.color;
+        ctx.font = 'bold 13px system-ui';
+        ctx.fillText('P1  (WASD Space)', 12, 52);
+      } else {
+        ctx.textAlign = 'right';
+        ctx.fillText(String(displayScore).padStart(5,'0'), p.xOffset + p.halfWidth - 12, 30);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = p.color;
+        ctx.font = 'bold 13px system-ui';
+        ctx.fillText(p.id===1 ? 'P1  (WASD Space)' : 'P2  (←→↑↓ Enter)', p.xOffset + 12, 52);
+      }
+      ctx.textAlign = 'left';
+
+      if (p.mouthOpen && p.alive) {
+        ctx.fillStyle = '#FFD54A';
+        ctx.font = 'bold 13px system-ui';
+        ctx.textAlign = 'center';
+        const cx = sharedLayout ? (p.id===1 ? WIDE_W*0.25 : WIDE_W*0.75) : (p.xOffset + p.halfWidth/2);
+        ctx.fillText('MOUTH OPEN!', cx, 70);
+        ctx.textAlign = 'left';
+      }
+      if (!p.alive || p.sinking) {
+        ctx.fillStyle = 'rgba(255,100,100,0.85)';
+        ctx.font = 'bold 14px system-ui';
+        ctx.textAlign = 'center';
+        const cx = sharedLayout ? p.x : (p.xOffset + p.halfWidth/2);
+        ctx.fillText(p.sinking ? 'SINKING…' : 'OUT', cx, p.y - 50);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    function drawZzz(p) {
+      for (const z of p.zzz) {
+        const a = Math.max(0, 1 - z.life/z.maxLife);
+        ctx.save(); ctx.globalAlpha = a*0.75; ctx.fillStyle = '#fff';
+        ctx.font = `bold ${11+z.life*4}px system-ui`; ctx.fillText('Z', z.x, z.y); ctx.restore();
+      }
+    }
+
+    function drawMenu() {
+      canvas.width = SINGLE_W; canvas.height = H; resizeCanvas();
+      ctx.fillStyle = '#0d2137'; ctx.fillRect(0,0,SINGLE_W,H);
+      ctx.fillStyle = '#FFD54A'; ctx.font = 'bold 32px system-ui'; ctx.textAlign = 'center';
+      ctx.fillText('Sleepy Psyduck', SINGLE_W/2, 110);
+      ctx.fillStyle = '#8EC8E0'; ctx.font = '18px system-ui'; ctx.fillText('River Raft', SINGLE_W/2, 140);
+
+      const opts = [
+        'Single Player',
+        '2P Split Screen',
+        '2P Shared Battle',
+        'Leaderboard'
+      ];
+      opts.forEach((txt,i) => {
+        const y = 230 + i*70, selected = menuSelection === i;
+        ctx.fillStyle = selected ? 'rgba(255,217,61,0.22)' : 'rgba(255,255,255,0.07)';
+        ctx.beginPath();
+        const x=SINGLE_W/2-150, yy=y-26, ww=300, hh=52, r=14;
+        ctx.moveTo(x+r,yy); ctx.arcTo(x+ww,yy,x+ww,yy+hh,r); ctx.arcTo(x+ww,yy+hh,x,yy+hh,r);
+        ctx.arcTo(x,yy+hh,x,yy,r); ctx.arcTo(x,yy,x+ww,yy,r); ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = selected ? '#FFD54A' : 'rgba(255,255,255,0.25)';
+        ctx.lineWidth = selected ? 3 : 1.5; ctx.stroke();
+        ctx.fillStyle = selected ? '#FFD54A' : '#fff';
+        ctx.font = selected ? 'bold 19px system-ui' : '17px system-ui';
+        ctx.fillText(txt, SINGLE_W/2, y+7);
+      });
+
+      ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.font = '13px system-ui';
+      ctx.fillText('↑↓ select   •   Enter / click', SINGLE_W/2, 540);
+      ctx.font = '12px system-ui'; ctx.fillStyle = 'rgba(255,255,255,0.38)';
+      ctx.fillText('P1: WASD + Space     P2: ←→↑↓ + Enter', SINGLE_W/2, 570);
+      ctx.fillText('Esc / M – menu     Scores save on this device', SINGLE_W/2, 595);
+      ctx.textAlign = 'left';
+    }
+
+    function drawLeaderboard() {
+      canvas.width = SINGLE_W; canvas.height = H; resizeCanvas();
+      ctx.fillStyle = '#0d2137'; ctx.fillRect(0,0,SINGLE_W,H);
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = 'bold 28px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Leaderboard', SINGLE_W/2, 80);
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.font = '13px system-ui';
+      ctx.fillText('Top single-player scores (this device)', SINGLE_W/2, 110);
+
+      const entries = loadLeaderboard();
+      if (entries.length === 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+        ctx.font = '16px system-ui';
+        ctx.fillText('No scores yet — go raft!', SINGLE_W/2, 280);
+      } else {
+        entries.slice(0, LB_MAX).forEach((e, i) => {
+          const y = 160 + i * 42;
+          ctx.fillStyle = i === 0 ? 'rgba(255,217,61,0.18)' : 'rgba(255,255,255,0.06)';
+          ctx.fillRect(40, y - 22, SINGLE_W - 80, 36);
+          ctx.fillStyle = i === 0 ? '#FFD54A' : '#fff';
+          ctx.font = i === 0 ? 'bold 16px system-ui' : '15px system-ui';
+          ctx.textAlign = 'left';
+          ctx.fillText(`${i + 1}.`, 55, y);
+          ctx.fillText(e.label || 'Player', 90, y);
+          ctx.textAlign = 'right';
+          ctx.fillText(String(e.score), SINGLE_W - 55, y);
+          ctx.fillStyle = 'rgba(255,255,255,0.35)';
+          ctx.font = '11px system-ui';
+          ctx.fillText(e.date || '', SINGLE_W - 55, y + 14);
+        });
+      }
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.font = '14px system-ui';
+      ctx.fillText('Esc / M / click — back to menu', SINGLE_W/2, H - 50);
+      ctx.textAlign = 'left';
+    }
+
+    // ------------------------------------------------------------
+    // Main loop
+    // ------------------------------------------------------------
+    function update(dt) {
+      if (mode === 'menu' || mode === 'leaderboard') return;
+      gameTime += dt;
+
+      if (mode === 'shared') {
+        worldScrollY += (130 + Math.min(150, gameTime * 3.2)) * dt;
+      }
+
+      updateShared(dt);
+      if (p1) updatePlayer(p1, dt);
+      if (p2) updatePlayer(p2, dt);
+
+      // Player collision after both moved
+      resolvePlayerCollision();
+    }
+
+    function drawVersusOrSharedResult() {
+      if ((mode !== 'versus' && mode !== 'shared') || !p1 || !p2) return;
+
+      let winner = 0;
+      let show = false;
+
+      if (mode === 'shared') {
+        // Last player standing wins as soon as the other is fully out
+        const p1Out = !p1.alive;
+        const p2Out = !p2.alive;
+        if (p1Out && !p2Out) { winner = 2; show = true; }
+        else if (p2Out && !p1Out) { winner = 1; show = true; }
+        else if (p1Out && p2Out) {
+          // both out same frame – fall back to score
+          const s1 = p1.finalScore || p1.score;
+          const s2 = p2.finalScore || p2.score;
+          if (s1 > s2) winner = 1;
+          else if (s2 > s1) winner = 2;
+          show = true;
+        }
+      } else {
+        // Versus: wait until both are out, then compare scores
+        if (p1.alive || p2.alive) return;
+        const s1 = p1.finalScore || p1.score;
+        const s2 = p2.finalScore || p2.score;
+        if (s1 > s2) winner = 1;
+        else if (s2 > s1) winner = 2;
+        show = true;
+      }
+
+      if (!show) return;
+
+      // Freeze survivor score when match ends
+      if (p1.alive && p1.finalScore === 0) p1.finalScore = p1.score;
+      if (p2.alive && p2.finalScore === 0) p2.finalScore = p2.score;
+
+      const s1 = p1.finalScore || p1.score;
+      const s2 = p2.finalScore || p2.score;
+
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(0, 0, WIDE_W, H);
+      ctx.textAlign = 'center';
+
+      if (winner === 0) {
+        ctx.fillStyle = '#FFD54A';
+        ctx.font = 'bold 36px system-ui';
+        ctx.fillText('DRAW!', WIDE_W/2, H/2 - 40);
+      } else {
+        ctx.fillStyle = winner === 1 ? '#FFD93D' : '#5B9BD5';
+        ctx.font = 'bold 40px system-ui';
+        ctx.fillText(`PLAYER ${winner} WINS!`, WIDE_W/2, H/2 - 40);
+        if (mode === 'shared') {
+          ctx.fillStyle = 'rgba(255,255,255,0.75)';
+          ctx.font = '16px system-ui';
+          ctx.fillText('Last player standing!', WIDE_W/2, H/2 - 8);
+        }
+      }
+      ctx.fillStyle = '#fff';
+      ctx.font = '20px system-ui';
+      ctx.fillText(`P1  ${s1}    –    P2  ${s2}`, WIDE_W/2, H/2 + 28);
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.font = '15px system-ui';
+      ctx.fillText('R – play again     Esc / M – title menu', WIDE_W/2, H/2 + 65);
+      ctx.textAlign = 'left';
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (mode === 'menu') { drawMenu(); return; }
+      if (mode === 'leaderboard') { drawLeaderboard(); return; }
+
+      if (mode === 'shared') {
+        // One full-width background
+        drawBackgroundFull(worldScrollY, 0, WIDE_W);
+
+        // Shared rocks/fish in world space
+        for (const r of sharedRocks) {
+          drawRockAt(r.x, r.y, r.r, r.rot);
+        }
+        for (const f of sharedFishes) {
+          // show if not caught by both? show until both caught or gone
+          drawFishAt(f.x, f.y, f.vx, f.vy, f.r);
+        }
+
+        for (const p of [p1, p2]) {
+          if (!p) continue;
+          if (p.invincibleTimer <= 0 || Math.floor(p.invincibleTimer*10)%2 === 0) {
+            drawPlayer(p);
+          }
+          drawZzz(p);
+          for (const pt of p.particles) {
+            const a = Math.max(0, 1 - pt.life/pt.maxLife);
+            ctx.fillStyle = pt.color + (a*0.85) + ')';
+            ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size*a, 0, Math.PI*2); ctx.fill();
+          }
+          drawUI(p, true);
+        }
+      } else {
+        // single or versus (split)
+        const players = [p1, p2].filter(Boolean);
+        for (const p of players) {
+          drawBackground(p);
+
+          if (mode === 'single') {
+            for (const r of p.rocks) drawRockAt(r.x, r.y, r.r, r.rot);
+            for (const f of p.fishes) if (!f.caught) drawFishAt(f.x, f.y, f.vx, f.vy, f.r);
+          } else {
+            for (const r of sharedRocks) {
+              drawRockAt(p.xOffset + r.localX, r.y, r.r, r.rot);
+            }
+            for (const f of sharedFishes) {
+              if (f.caughtBy[p.id]) continue;
+              drawFishAt(p.xOffset + f.localX, f.y, f.vx, f.vy, f.r);
+            }
+          }
+
+          if (p.invincibleTimer <= 0 || Math.floor(p.invincibleTimer*10)%2 === 0) {
+            drawPlayer(p);
+          }
+          drawZzz(p);
+          for (const pt of p.particles) {
+            const a = Math.max(0, 1 - pt.life/pt.maxLife);
+            ctx.fillStyle = pt.color + (a*0.85) + ')';
+            ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size*a, 0, Math.PI*2); ctx.fill();
+          }
+          drawUI(p, false);
+        }
+
+        if (mode === 'versus') {
+          ctx.fillStyle = 'rgba(0,0,0,0.35)';
+          ctx.fillRect(SINGLE_W-3, 0, 6, H);
+          ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+          ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.moveTo(SINGLE_W,0); ctx.lineTo(SINGLE_W,H); ctx.stroke();
+        }
+      }
+
+      if (mode === 'single' && p1 && !p1.alive) {
+        ctx.fillStyle = 'rgba(0,0,0,0.6)';
+        ctx.fillRect(0,0,SINGLE_W,H);
+        ctx.fillStyle = '#FFD54A';
+        ctx.font = 'bold 34px system-ui';
+        ctx.textAlign = 'center';
+        ctx.fillText('GAME OVER', SINGLE_W/2, H/2-40);
+        ctx.fillStyle = '#fff';
+        ctx.font = '18px system-ui';
+        ctx.fillText(`Score: ${p1.finalScore || p1.score}`, SINGLE_W/2, H/2);
+        ctx.font = '14px system-ui';
+        ctx.fillStyle = 'rgba(255,255,255,0.65)';
+        ctx.fillText('R – restart     Esc / M – title menu', SINGLE_W/2, H/2+40);
+        ctx.textAlign = 'left';
+      }
+
+      drawVersusOrSharedResult();
+    }
+
+    function gameLoop(ts) {
+      if (!lastTime) lastTime = ts;
+      const dt = Math.min((ts - lastTime)/1000, 0.05);
+      lastTime = ts;
+      update(dt);
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+    requestAnimationFrame(gameLoop);
+  </script>
+</body>
+</html>
