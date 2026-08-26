@@ -1,1 +1,1179 @@
-PLACEHOLDER_WILL_FAIL
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+  <title>Sleepy Psyduck River Raft</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a1628;
+      display: flex; justify-content: center; align-items: center;
+      overflow: auto;
+      font-family: system-ui, -apple-system, sans-serif;
+      touch-action: none; user-select: none;
+    }
+    canvas {
+      display: block;
+      background: #1a3a5c;
+      border-radius: 10px;
+      box-shadow: 0 0 40px rgba(0,0,0,0.55);
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="420" height="720"></canvas>
+
+  <script>
+    // ============================================================
+    // Sleepy Psyduck River Raft
+    // Single / Split Versus / Shared Battle (bump each other)
+    // ============================================================
+
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    const SINGLE_W = 420;
+    const WIDE_W = 840;   // versus + shared
+    const H = 720;
+
+    function resizeCanvas() {
+      const maxW = window.innerWidth - 24;
+      const maxH = window.innerHeight - 24;
+      const aspect = canvas.width / canvas.height;
+      let w = Math.min(maxW, canvas.width);
+      let h = w / aspect;
+      if (h > maxH) { h = maxH; w = h * aspect; }
+      if (w < maxW && h < maxH) {
+        const scale = Math.min(maxW / canvas.width, maxH / canvas.height, 1.35);
+        w = canvas.width * scale;
+        h = canvas.height * scale;
+      }
+      canvas.style.width = Math.floor(w) + 'px';
+      canvas.style.height = Math.floor(h) + 'px';
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    let mode = 'menu';          // 'menu' | 'ready' | 'single' | 'versus' | 'shared' | 'leaderboard' | 'howto' | 'nameentry'
+    let lastTime = 0;
+    let menuSelection = 0;     // 0 single, 1 versus, 2 shared, 3 leaderboard, 4 howto
+    let gameTime = 0;
+    let pendingMode = null;    // mode waiting on ready screen
+    let nameEntryScore = 0;
+    let nameEntryText = '';
+    const LB_KEY = 'psyduckRaftLeaderboard';
+    const LB_MAX = 20;
+
+    function loadLeaderboard() {
+      try {
+        const raw = localStorage.getItem(LB_KEY);
+        if (!raw) return [];
+        const arr = JSON.parse(raw);
+        return Array.isArray(arr) ? arr : [];
+      } catch (e) { return []; }
+    }
+
+    function saveLeaderboard(arr) {
+      try { localStorage.setItem(LB_KEY, JSON.stringify(arr.slice(0, LB_MAX))); } catch (e) {}
+    }
+
+    function qualifiesForLeaderboard(score) {
+      const lb = loadLeaderboard();
+      if (lb.length < LB_MAX) return true;
+      return score > (lb[lb.length - 1]?.score || 0);
+    }
+
+    function submitScore(name, score) {
+      const lb = loadLeaderboard();
+      lb.push({ name: (name || 'Anonymous').slice(0, 12), score: Math.floor(score), date: Date.now() });
+      lb.sort((a, b) => b.score - a.score);
+      saveLeaderboard(lb.slice(0, LB_MAX));
+    }
+
+    // Audio
+    let audioCtx = null;
+    let titleOsc = null;
+    let titleGain = null;
+    let streamNodes = [];
+    let musicPlaying = false;
+
+    function ensureAudio() {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    }
+
+    function startTitleMusic() {
+      ensureAudio();
+      if (musicPlaying) return;
+      musicPlaying = true;
+      const now = audioCtx.currentTime;
+      titleGain = audioCtx.createGain();
+      titleGain.gain.setValueAtTime(0.08, now);
+      titleGain.connect(audioCtx.destination);
+
+      const notes = [261.63, 293.66, 329.63, 349.23, 392.00, 440.00, 493.88, 523.25];
+      let t = now;
+      function schedule() {
+        if (!musicPlaying) return;
+        for (let i = 0; i < 8; i++) {
+          const osc = audioCtx.createOscillator();
+          const g = audioCtx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.value = notes[i % notes.length] * (i < 4 ? 1 : 0.5);
+          g.gain.setValueAtTime(0, t);
+          g.gain.linearRampToValueAtTime(0.06, t + 0.05);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+          osc.connect(g); g.connect(titleGain);
+          osc.start(t); osc.stop(t + 0.45);
+          t += 0.22;
+        }
+        t += 0.3;
+        setTimeout(schedule, 2200);
+      }
+      schedule();
+
+      // stream ambience
+      const noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * 2, audioCtx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.15;
+      const noise = audioCtx.createBufferSource();
+      noise.buffer = noiseBuf;
+      noise.loop = true;
+      const noiseFilter = audioCtx.createBiquadFilter();
+      noiseFilter.type = 'lowpass';
+      noiseFilter.frequency.value = 400;
+      const noiseGain = audioCtx.createGain();
+      noiseGain.gain.value = 0.04;
+      noise.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseGain.connect(audioCtx.destination);
+      noise.start();
+      streamNodes = [noise, noiseGain];
+    }
+
+    function stopTitleMusic() {
+      musicPlaying = false;
+      if (titleGain) {
+        try { titleGain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3); } catch(e){}
+      }
+      streamNodes.forEach(n => { try { n.stop?.(); n.disconnect?.(); } catch(e){} });
+      streamNodes = [];
+    }
+
+    function playRockHit() {
+      ensureAudio();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(120, now);
+      osc.frequency.exponentialRampToValueAtTime(40, now + 0.15);
+      g.gain.setValueAtTime(0.25, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+      osc.connect(g); g.connect(audioCtx.destination);
+      osc.start(now); osc.stop(now + 0.25);
+    }
+
+    function playFishEat() {
+      ensureAudio();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(600, now);
+      osc.frequency.exponentialRampToValueAtTime(900, now + 0.08);
+      g.gain.setValueAtTime(0.2, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      osc.connect(g); g.connect(audioCtx.destination);
+      osc.start(now); osc.stop(now + 0.2);
+    }
+
+    function playFishSplash() {
+      ensureAudio();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(300, now);
+      osc.frequency.exponentialRampToValueAtTime(80, now + 0.2);
+      g.gain.setValueAtTime(0.15, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+      osc.connect(g); g.connect(audioCtx.destination);
+      osc.start(now); osc.stop(now + 0.3);
+    }
+
+    function playBump() {
+      ensureAudio();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(80, now);
+      osc.frequency.exponentialRampToValueAtTime(30, now + 0.1);
+      g.gain.setValueAtTime(0.18, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      osc.connect(g); g.connect(audioCtx.destination);
+      osc.start(now); osc.stop(now + 0.2);
+    }
+
+    // Game state
+    let p1 = null, p2 = null;
+    let sharedRocks = [];
+    let sharedFishes = [];
+    let sharedSpawnTimer = 0;
+    let sharedFishTimer = 0;
+
+    function makePlayer(id, xOffset) {
+      return {
+        id,
+        xOffset,
+        x: SINGLE_W / 2,
+        y: H * 0.7,
+        vx: 0,
+        vy: 0,
+        hp: 3,
+        score: 0,
+        finalScore: 0,
+        alive: true,
+        invincibleTimer: 0,
+        rocks: [],
+        fishes: [],
+        particles: [],
+        spawnTimer: 0,
+        fishTimer: 1.5,
+        namePromptDone: false,
+        steerX: 0,
+        steerY: 0,
+        steerDecay: 0,
+        mouthOpen: false,
+        mouthTimer: 0,
+        zzzTimer: 0,
+        bobPhase: Math.random() * Math.PI * 2,
+      };
+    }
+
+    function requestMode(m) {
+      pendingMode = m;
+      mode = 'ready';
+      startTitleMusic();
+    }
+
+    function actuallyStartMode(m) {
+      mode = m;
+      gameTime = 0;
+      sharedRocks = [];
+      sharedFishes = [];
+      sharedSpawnTimer = 0;
+      sharedFishTimer = 1.2;
+      if (m === 'single') {
+        canvas.width = SINGLE_W;
+        p1 = makePlayer(1, 0);
+        p2 = null;
+      } else {
+        canvas.width = WIDE_W;
+        p1 = makePlayer(1, 0);
+        p2 = makePlayer(2, SINGLE_W);
+      }
+      resizeCanvas();
+      startTitleMusic();
+    }
+
+    function backToMenu() {
+      mode = 'menu';
+      pendingMode = null;
+      p1 = p2 = null;
+      canvas.width = SINGLE_W;
+      resizeCanvas();
+      startTitleMusic();
+    }
+
+    // Input
+    const keys = {};
+    window.addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (mode === 'nameentry') {
+        if (e.key === 'Backspace') {
+          nameEntryText = nameEntryText.slice(0, -1);
+          e.preventDefault();
+        } else if (e.key === 'Enter') {
+          finishNameEntry();
+          e.preventDefault();
+        } else if (e.key.length === 1 && nameEntryText.length < 12) {
+          nameEntryText += e.key;
+          e.preventDefault();
+        }
+      }
+      if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','KeyW','KeyA','KeyS','KeyD','Space'].includes(e.code)) e.preventDefault();
+    });
+    window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+    function handleSteer(p, left, right, up, down) {
+      if (!p || !p.alive) return;
+      let dx = 0, dy = 0;
+      if (left) dx -= 1;
+      if (right) dx += 1;
+      if (up) dy -= 1;
+      if (down) dy += 1;
+      if (dx || dy) {
+        p.steerX = dx;
+        p.steerY = dy;
+        p.steerDecay = 0.35;
+      }
+    }
+
+    function updateInput(dt) {
+      if (mode === 'single' || mode === 'versus' || mode === 'shared') {
+        if (p1) {
+          handleSteer(p1, keys['KeyA'] || keys['ArrowLeft'], keys['KeyD'] || keys['ArrowRight'], keys['KeyW'] || keys['ArrowUp'], keys['KeyS'] || keys['ArrowDown']);
+        }
+        if (p2 && (mode === 'versus' || mode === 'shared')) {
+          handleSteer(p2, keys['KeyJ'] || keys['ArrowLeft'], keys['KeyL'] || keys['ArrowRight'], keys['KeyI'] || keys['ArrowUp'], keys['KeyK'] || keys['ArrowDown']);
+        }
+      }
+    }
+
+    // Touch
+    let touches = {};
+    canvas.addEventListener('touchstart', e => {
+      e.preventDefault();
+      ensureAudio();
+      for (const t of e.changedTouches) {
+        touches[t.identifier] = { x: t.clientX, y: t.clientY };
+        handlePointer(t.clientX, t.clientY, true);
+      }
+    }, { passive: false });
+    canvas.addEventListener('touchmove', e => {
+      e.preventDefault();
+      for (const t of e.changedTouches) {
+        touches[t.identifier] = { x: t.clientX, y: t.clientY };
+      }
+    }, { passive: false });
+    canvas.addEventListener('touchend', e => {
+      e.preventDefault();
+      for (const t of e.changedTouches) delete touches[t.identifier];
+    }, { passive: false });
+    canvas.addEventListener('mousedown', e => {
+      ensureAudio();
+      handlePointer(e.clientX, e.clientY, true);
+    });
+
+    function canvasToLocal(cx, cy) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      return { x: (cx - rect.left) * scaleX, y: (cy - rect.top) * scaleY };
+    }
+
+    function handlePointer(cx, cy, isClick) {
+      const { x, y } = canvasToLocal(cx, cy);
+      if (mode === 'menu') {
+        if (!isClick) return;
+        const items = ['Single Player', '2P Split', '2P Shared Battle', 'Leaderboard', 'How to Play'];
+        const startY = 280;
+        for (let i = 0; i < items.length; i++) {
+          if (y > startY + i * 48 - 20 && y < startY + i * 48 + 20) {
+            menuSelection = i;
+            if (i === 0) requestMode('single');
+            else if (i === 1) requestMode('versus');
+            else if (i === 2) requestMode('shared');
+            else if (i === 3) mode = 'leaderboard';
+            else if (i === 4) mode = 'howto';
+            return;
+          }
+        }
+      } else if (mode === 'ready') {
+        if (isClick) actuallyStartMode(pendingMode);
+      } else if (mode === 'leaderboard' || mode === 'howto') {
+        if (isClick) backToMenu();
+      } else if (mode === 'nameentry') {
+        // handled by keyboard mostly; buttons
+        if (isClick && y > H - 100) finishNameEntry();
+      } else if ((mode === 'single' && p1 && !p1.alive) || (mode === 'versus' || mode === 'shared')) {
+        // result buttons
+        if (isClick) {
+          const bw = 140, bh = 44;
+          const btnY = H / 2 + 60;
+          const w = mode === 'single' ? SINGLE_W : WIDE_W;
+          if (y > btnY && y < btnY + bh) {
+            if (x > w/2 - bw - 10 && x < w/2 - 10) {
+              // Retry
+              if (mode === 'single' && p1 && qualifiesForLeaderboard(p1.finalScore || p1.score) && !p1.namePromptDone) {
+                beginNameEntry(p1.finalScore || p1.score);
+              } else {
+                actuallyStartMode(mode === 'single' ? 'single' : mode);
+              }
+            } else if (x > w/2 + 10 && x < w/2 + bw + 10) {
+              // Menu
+              if (mode === 'single' && p1 && qualifiesForLeaderboard(p1.finalScore || p1.score) && !p1.namePromptDone) {
+                beginNameEntry(p1.finalScore || p1.score);
+              } else {
+                backToMenu();
+              }
+            }
+          }
+        }
+      }
+
+      // relative touch steering for single / shared
+      if ((mode === 'single' || mode === 'shared') && p1 && p1.alive) {
+        const dx = x - (p1.x + p1.xOffset);
+        const dy = y - p1.y;
+        if (Math.abs(dx) > 20 || Math.abs(dy) > 20) {
+          p1.steerX = Math.max(-1, Math.min(1, dx / 80));
+          p1.steerY = Math.max(-1, Math.min(1, dy / 80));
+          p1.steerDecay = 0.4;
+        }
+      }
+      if (mode === 'shared' && p2 && p2.alive) {
+        const dx = x - (p2.x + p2.xOffset);
+        const dy = y - p2.y;
+        if (Math.abs(dx) > 20 || Math.abs(dy) > 20) {
+          p2.steerX = Math.max(-1, Math.min(1, dx / 80));
+          p2.steerY = Math.max(-1, Math.min(1, dy / 80));
+          p2.steerDecay = 0.4;
+        }
+      }
+    }
+
+    function beginNameEntry(score) {
+      nameEntryScore = score;
+      nameEntryText = '';
+      mode = 'nameentry';
+      if (p1) p1.namePromptDone = true;
+    }
+
+    function finishNameEntry() {
+      submitScore(nameEntryText || 'Anon', nameEntryScore);
+      backToMenu();
+    }
+
+    // Spawning
+    function spawnRock(p) {
+      const r = 18 + Math.random() * 22;
+      p.rocks.push({
+        x: 40 + Math.random() * (SINGLE_W - 80),
+        y: -r - 20,
+        r,
+        rot: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() - 0.5) * 2,
+      });
+    }
+
+    function spawnSharedRock() {
+      const r = 18 + Math.random() * 22;
+      sharedRocks.push({
+        localX: 40 + Math.random() * (SINGLE_W - 80),
+        y: -r - 20,
+        r,
+        rot: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() - 0.5) * 2,
+      });
+    }
+
+    function spawnFish(p) {
+      const side = Math.random() < 0.5 ? -1 : 1;
+      p.fishes.push({
+        x: side < 0 ? -30 : SINGLE_W + 30,
+        y: 80 + Math.random() * (H * 0.5),
+        vx: side * (40 + Math.random() * 50),
+        vy: (Math.random() - 0.5) * 30,
+        r: 12 + Math.random() * 6,
+        caught: false,
+      });
+    }
+
+    function spawnSharedFish() {
+      const side = Math.random() < 0.5 ? -1 : 1;
+      sharedFishes.push({
+        localX: side < 0 ? -30 : SINGLE_W + 30,
+        y: 80 + Math.random() * (H * 0.5),
+        vx: side * (40 + Math.random() * 50),
+        vy: (Math.random() - 0.5) * 30,
+        r: 12 + Math.random() * 6,
+        caught: false,
+      });
+    }
+
+    // Update
+    function updatePlayer(p, dt) {
+      if (!p.alive) return;
+      p.bobPhase += dt * 3;
+      p.zzzTimer += dt;
+
+      if (p.steerDecay > 0) {
+        p.steerDecay -= dt;
+        p.vx += p.steerX * 320 * dt;
+        p.vy += p.steerY * 180 * dt;
+      } else {
+        p.steerX *= 0.9;
+        p.steerY *= 0.9;
+      }
+
+      p.vx *= 0.92;
+      p.vy *= 0.88;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+
+      p.x = Math.max(30, Math.min(SINGLE_W - 30, p.x));
+      p.y = Math.max(H * 0.25, Math.min(H - 40, p.y));
+
+      if (p.invincibleTimer > 0) p.invincibleTimer -= dt;
+
+      // rocks
+      for (let i = p.rocks.length - 1; i >= 0; i--) {
+        const r = p.rocks[i];
+        r.y += (110 + gameTime * 2) * dt;
+        r.rot += r.rotSpeed * dt;
+        if (r.y > H + 50) { p.rocks.splice(i, 1); continue; }
+        if (p.invincibleTimer <= 0) {
+          const dx = p.x - r.x, dy = p.y - r.y;
+          if (dx * dx + dy * dy < (28 + r.r) * (28 + r.r)) {
+            p.hp -= 1;
+            p.invincibleTimer = 1.2;
+            playRockHit();
+            for (let k = 0; k < 8; k++) {
+              p.particles.push({
+                x: p.x, y: p.y,
+                vx: (Math.random() - 0.5) * 120,
+                vy: (Math.random() - 0.5) * 120,
+                life: 0.4, maxLife: 0.4,
+                size: 3 + Math.random() * 4,
+                color: 'rgba(255,100,50,',
+              });
+            }
+            if (p.hp <= 0) {
+              p.alive = false;
+              p.finalScore = p.score;
+            }
+          }
+        }
+      }
+
+      // fishes
+      for (let i = p.fishes.length - 1; i >= 0; i--) {
+        const f = p.fishes[i];
+        if (f.caught) continue;
+        f.x += f.vx * dt;
+        f.y += f.vy * dt;
+        if (f.x < -50 || f.x > SINGLE_W + 50) { p.fishes.splice(i, 1); continue; }
+        const dx = p.x - f.x, dy = p.y - f.y;
+        if (dx * dx + dy * dy < (30 + f.r) * (30 + f.r)) {
+          f.caught = true;
+          p.score += 10;
+          playFishEat();
+          for (let k = 0; k < 6; k++) {
+            p.particles.push({
+              x: f.x, y: f.y,
+              vx: (Math.random() - 0.5) * 80,
+              vy: (Math.random() - 0.5) * 80,
+              life: 0.5, maxLife: 0.5,
+              size: 2 + Math.random() * 3,
+              color: 'rgba(100,200,255,',
+            });
+          }
+        }
+      }
+
+      p.spawnTimer -= dt;
+      if (p.spawnTimer <= 0) {
+        spawnRock(p);
+        p.spawnTimer = 1.1 + Math.random() * 0.6 - Math.min(gameTime * 0.01, 0.4);
+      }
+      p.fishTimer -= dt;
+      if (p.fishTimer <= 0) {
+        spawnFish(p);
+        p.fishTimer = 2.5 + Math.random() * 2;
+      }
+
+      for (let i = p.particles.length - 1; i >= 0; i--) {
+        const pt = p.particles[i];
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        pt.life -= dt;
+        if (pt.life <= 0) p.particles.splice(i, 1);
+      }
+
+      p.score += dt * 2;
+    }
+
+    function updateShared(dt) {
+      sharedSpawnTimer -= dt;
+      if (sharedSpawnTimer <= 0) {
+        spawnSharedRock();
+        sharedSpawnTimer = 1.0 + Math.random() * 0.5 - Math.min(gameTime * 0.01, 0.35);
+      }
+      sharedFishTimer -= dt;
+      if (sharedFishTimer <= 0) {
+        spawnSharedFish();
+        sharedFishTimer = 2.2 + Math.random() * 1.5;
+      }
+
+      for (let i = sharedRocks.length - 1; i >= 0; i--) {
+        const r = sharedRocks[i];
+        r.y += (105 + gameTime * 1.8) * dt; // slightly slower
+        r.rot += r.rotSpeed * dt;
+        if (r.y > H + 50) { sharedRocks.splice(i, 1); continue; }
+        for (const p of [p1, p2]) {
+          if (!p || !p.alive || p.invincibleTimer > 0) continue;
+          const dx = p.x - r.localX, dy = p.y - r.y;
+          if (dx * dx + dy * dy < (28 + r.r) * (28 + r.r)) {
+            p.hp -= 1;
+            p.invincibleTimer = 1.2;
+            playRockHit();
+            for (let k = 0; k < 8; k++) {
+              p.particles.push({
+                x: p.x + p.xOffset, y: p.y,
+                vx: (Math.random() - 0.5) * 120,
+                vy: (Math.random() - 0.5) * 120,
+                life: 0.4, maxLife: 0.4,
+                size: 3 + Math.random() * 4,
+                color: 'rgba(255,100,50,',
+              });
+            }
+            if (p.hp <= 0) {
+              p.alive = false;
+              p.finalScore = p.score;
+            }
+          }
+        }
+      }
+
+      for (let i = sharedFishes.length - 1; i >= 0; i--) {
+        const f = sharedFishes[i];
+        if (f.caught) { sharedFishes.splice(i, 1); continue; }
+        f.localX += f.vx * dt;
+        f.y += f.vy * dt;
+        if (f.localX < -50 || f.localX > SINGLE_W + 50) { sharedFishes.splice(i, 1); continue; }
+        for (const p of [p1, p2]) {
+          if (!p || !p.alive || f.caught) continue;
+          const dx = p.x - f.localX, dy = p.y - f.y;
+          if (dx * dx + dy * dy < (30 + f.r) * (30 + f.r)) {
+            f.caught = true;
+            p.score += 10;
+            playFishEat();
+            for (let k = 0; k < 6; k++) {
+              p.particles.push({
+                x: f.localX + p.xOffset, y: f.y,
+                vx: (Math.random() - 0.5) * 80,
+                vy: (Math.random() - 0.5) * 80,
+                life: 0.5, maxLife: 0.5,
+                size: 2 + Math.random() * 3,
+                color: 'rgba(100,200,255,',
+              });
+            }
+            break;
+          }
+        }
+      }
+
+      // bump
+      if (p1 && p2 && p1.alive && p2.alive) {
+        const dx = p1.x - p2.x, dy = p1.y - p2.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < 50 && dist > 0) {
+          const nx = dx / dist, ny = dy / dist;
+          const push = 180;
+          p1.vx += nx * push * dt * 8;
+          p1.vy += ny * push * dt * 8;
+          p2.vx -= nx * push * dt * 8;
+          p2.vy -= ny * push * dt * 8;
+          playBump();
+        }
+      }
+
+      for (const p of [p1, p2]) {
+        if (!p) continue;
+        updatePlayerPhysicsOnly(p, dt);
+      }
+    }
+
+    function updatePlayerPhysicsOnly(p, dt) {
+      if (!p.alive) return;
+      p.bobPhase += dt * 3;
+      p.zzzTimer += dt;
+      if (p.steerDecay > 0) {
+        p.steerDecay -= dt;
+        p.vx += p.steerX * 320 * dt;
+        p.vy += p.steerY * 180 * dt;
+      } else {
+        p.steerX *= 0.9;
+        p.steerY *= 0.9;
+      }
+      p.vx *= 0.92;
+      p.vy *= 0.88;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.x = Math.max(30, Math.min(SINGLE_W - 30, p.x));
+      p.y = Math.max(H * 0.25, Math.min(H - 40, p.y));
+      if (p.invincibleTimer > 0) p.invincibleTimer -= dt;
+      p.score += dt * 2;
+      for (let i = p.particles.length - 1; i >= 0; i--) {
+        const pt = p.particles[i];
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        pt.life -= dt;
+        if (pt.life <= 0) p.particles.splice(i, 1);
+      }
+    }
+
+    function update(dt) {
+      if (mode === 'single') {
+        gameTime += dt;
+        updateInput(dt);
+        updatePlayer(p1, dt);
+      } else if (mode === 'versus' || mode === 'shared') {
+        gameTime += dt;
+        updateInput(dt);
+        if (mode === 'versus') {
+          updatePlayer(p1, dt);
+          updatePlayer(p2, dt);
+        } else {
+          updateShared(dt);
+        }
+      }
+    }
+
+    // Drawing
+    function drawBackground(p) {
+      const off = p ? p.xOffset : 0;
+      // sky
+      const grad = ctx.createLinearGradient(off, 0, off, H * 0.35);
+      grad.addColorStop(0, '#87CEEB');
+      grad.addColorStop(1, '#4A90A4');
+      ctx.fillStyle = grad;
+      ctx.fillRect(off, 0, SINGLE_W, H * 0.35);
+
+      // water
+      const wgrad = ctx.createLinearGradient(off, H * 0.3, off, H);
+      wgrad.addColorStop(0, '#2E8B8B');
+      wgrad.addColorStop(0.4, '#1A6B6B');
+      wgrad.addColorStop(1, '#0D4A4A');
+      ctx.fillStyle = wgrad;
+      ctx.fillRect(off, H * 0.3, SINGLE_W, H * 0.7);
+
+      // water lines / ripples
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.lineWidth = 1.5;
+      for (let i = 0; i < 12; i++) {
+        const yy = H * 0.35 + ((i * 55 + gameTime * 40) % (H * 0.7));
+        ctx.beginPath();
+        for (let x = 0; x < SINGLE_W; x += 8) {
+          const wave = Math.sin(x * 0.04 + gameTime * 2 + i) * 3;
+          if (x === 0) ctx.moveTo(off + x, yy + wave);
+          else ctx.lineTo(off + x, yy + wave);
+        }
+        ctx.stroke();
+      }
+
+      // banks
+      ctx.fillStyle = '#2D5A27';
+      ctx.fillRect(off, 0, 18, H);
+      ctx.fillRect(off + SINGLE_W - 18, 0, 18, H);
+      ctx.fillStyle = '#3D7A37';
+      for (let y = 0; y < H; y += 30) {
+        ctx.beginPath();
+        ctx.arc(off + 9, y + 15, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(off + SINGLE_W - 9, y + 15, 12, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawRockAt(x, y, r, rot) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(rot);
+      ctx.fillStyle = '#5A5A5A';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r, r * 0.7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#7A7A7A';
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.2, -r * 0.15, r * 0.4, r * 0.25, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawFishAt(x, y, vx, vy, r) {
+      ctx.save();
+      ctx.translate(x, y);
+      const ang = Math.atan2(vy, vx);
+      ctx.rotate(ang);
+      ctx.fillStyle = '#FF8C42';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r, r * 0.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#FF6B2C';
+      ctx.beginPath();
+      ctx.moveTo(-r, 0);
+      ctx.lineTo(-r * 1.4, -r * 0.5);
+      ctx.lineTo(-r * 1.4, r * 0.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(r * 0.3, -r * 0.15, r * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.arc(r * 0.35, -r * 0.15, r * 0.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawPlayer(p) {
+      const x = p.x + p.xOffset;
+      const y = p.y + Math.sin(p.bobPhase) * 3;
+      // floaty
+      ctx.fillStyle = '#E8D5A3';
+      ctx.beginPath();
+      ctx.ellipse(x, y + 18, 32, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#C4A86A';
+      ctx.beginPath();
+      ctx.ellipse(x, y + 20, 28, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // body
+      ctx.fillStyle = '#F4D35E';
+      ctx.beginPath();
+      ctx.ellipse(x, y - 5, 22, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // head
+      ctx.fillStyle = '#F4D35E';
+      ctx.beginPath();
+      ctx.ellipse(x, y - 28, 18, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // beak
+      ctx.fillStyle = '#E07A3D';
+      ctx.beginPath();
+      ctx.ellipse(x, y - 22, 10, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // eyes closed (sleepy)
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(x - 7, y - 30, 4, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x + 7, y - 30, 4, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+
+      // arms on floaty
+      ctx.strokeStyle = '#F4D35E';
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x - 18, y - 5);
+      ctx.quadraticCurveTo(x - 28, y + 8, x - 22, y + 15);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(x + 18, y - 5);
+      ctx.quadraticCurveTo(x + 28, y + 8, x + 22, y + 15);
+      ctx.stroke();
+    }
+
+    function drawZzz(p) {
+      if (!p.alive) return;
+      const x = p.x + p.xOffset + 20;
+      const y = p.y - 50 + Math.sin(p.zzzTimer * 2) * 4;
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.font = '14px system-ui';
+      ctx.fillText('z', x, y);
+      ctx.font = '11px system-ui';
+      ctx.fillText('z', x + 8, y - 8);
+      ctx.font = '9px system-ui';
+      ctx.fillText('z', x + 14, y - 14);
+    }
+
+    function drawUI(p, full) {
+      const off = p.xOffset;
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(off + 8, 8, 120, 50);
+      ctx.fillStyle = '#fff';
+      ctx.font = '14px system-ui';
+      ctx.textAlign = 'left';
+      ctx.fillText(`HP: ${'♥'.repeat(p.hp)}${'♡'.repeat(3 - p.hp)}`, off + 14, 28);
+      ctx.fillText(`Score: ${Math.floor(p.score)}`, off + 14, 48);
+    }
+
+    function drawResultButtons(w) {
+      const bw = 140, bh = 44;
+      const btnY = H / 2 + 60;
+      ctx.fillStyle = '#4CAF50';
+      ctx.fillRect(w/2 - bw - 10, btnY, bw, bh);
+      ctx.fillStyle = '#2196F3';
+      ctx.fillRect(w/2 + 10, btnY, bw, bh);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 18px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Retry', w/2 - bw/2 - 10, btnY + 29);
+      ctx.fillText('Menu', w/2 + bw/2 + 10, btnY + 29);
+    }
+
+    function drawVersusOrSharedResult() {
+      if (mode !== 'versus' && mode !== 'shared') return;
+      const bothDead = p1 && p2 && !p1.alive && !p2.alive;
+      const oneAlive = (p1 && p1.alive) || (p2 && p2.alive);
+      if (!bothDead && oneAlive) return;
+
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(0, 0, WIDE_W, H);
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = 'bold 32px system-ui';
+      ctx.textAlign = 'center';
+      let winner = 'Draw!';
+      if (p1 && p2) {
+        if (p1.alive && !p2.alive) winner = 'Player 1 Wins!';
+        else if (p2.alive && !p1.alive) winner = 'Player 2 Wins!';
+        else if ((p1.finalScore || p1.score) > (p2.finalScore || p2.score)) winner = 'Player 1 Wins!';
+        else if ((p2.finalScore || p2.score) > (p1.finalScore || p1.score)) winner = 'Player 2 Wins!';
+      }
+      ctx.fillText(winner, WIDE_W / 2, H / 2 - 40);
+      ctx.fillStyle = '#fff';
+      ctx.font = '16px system-ui';
+      if (p1) ctx.fillText(`P1: ${Math.floor(p1.finalScore || p1.score)}`, WIDE_W / 2 - 80, H / 2);
+      if (p2) ctx.fillText(`P2: ${Math.floor(p2.finalScore || p2.score)}`, WIDE_W / 2 + 80, H / 2);
+      drawResultButtons(WIDE_W);
+    }
+
+    function drawMenu() {
+      drawBackground({ xOffset: 0 });
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
+      ctx.fillRect(0, 0, SINGLE_W, H);
+
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = 'bold 28px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Sleepy Psyduck', SINGLE_W / 2, 120);
+      ctx.fillText('River Raft', SINGLE_W / 2, 155);
+
+      // mini duck
+      const mx = SINGLE_W / 2, my = 210;
+      ctx.fillStyle = '#F4D35E';
+      ctx.beginPath(); ctx.ellipse(mx, my, 20, 24, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(mx, my - 22, 16, 14, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#E07A3D';
+      ctx.beginPath(); ctx.ellipse(mx, my - 16, 8, 5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#333'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(mx - 6, my - 24, 3, 0.2, Math.PI - 0.2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(mx + 6, my - 24, 3, 0.2, Math.PI - 0.2); ctx.stroke();
+
+      const items = ['Single Player', '2P Split', '2P Shared Battle', 'Leaderboard', 'How to Play'];
+      const startY = 280;
+      for (let i = 0; i < items.length; i++) {
+        const sel = menuSelection === i;
+        ctx.fillStyle = sel ? '#FFD54A' : '#fff';
+        ctx.font = sel ? 'bold 20px system-ui' : '18px system-ui';
+        ctx.fillText(items[i], SINGLE_W / 2, startY + i * 48);
+        if (sel) {
+          ctx.fillText('▶', SINGLE_W / 2 - 110, startY + i * 48);
+        }
+      }
+
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.font = '12px system-ui';
+      ctx.fillText('Tap or use arrows + Enter', SINGLE_W / 2, H - 30);
+    }
+
+    function drawReadyScreen() {
+      drawBackground({ xOffset: 0 });
+      ctx.fillStyle = 'rgba(0,0,0,0.5)';
+      ctx.fillRect(0, 0, SINGLE_W, H);
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = 'bold 32px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Ready?', SINGLE_W / 2, H / 2 - 20);
+      ctx.fillStyle = '#fff';
+      ctx.font = '18px system-ui';
+      ctx.fillText('Tap anywhere to start', SINGLE_W / 2, H / 2 + 20);
+      const labels = { single: 'Single Player', versus: '2P Split Screen', shared: '2P Shared Battle' };
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.font = '14px system-ui';
+      ctx.fillText(labels[pendingMode] || '', SINGLE_W / 2, H / 2 + 55);
+    }
+
+    function drawHowTo() {
+      drawBackground({ xOffset: 0 });
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(0, 0, SINGLE_W, H);
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = 'bold 24px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('How to Play', SINGLE_W / 2, 60);
+      ctx.fillStyle = '#fff';
+      ctx.font = '14px system-ui';
+      ctx.textAlign = 'left';
+      const lines = [
+        '• Steer with WASD / Arrows (P1)',
+        '• P2: IJKL or Arrows',
+        '• Multi-tap for stronger turns',
+        '• Avoid rocks — they hurt!',
+        '• Catch fish for points',
+        '• Shared mode: bump each other',
+        '• Last one floating wins',
+        '• Mobile: tap relative to duck',
+        '',
+        'Tap anywhere to return',
+      ];
+      lines.forEach((l, i) => ctx.fillText(l, 40, 110 + i * 28));
+    }
+
+    function drawLeaderboard() {
+      drawBackground({ xOffset: 0 });
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(0, 0, SINGLE_W, H);
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = 'bold 24px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Leaderboard', SINGLE_W / 2, 50);
+      const lb = loadLeaderboard();
+      ctx.font = '14px system-ui';
+      ctx.textAlign = 'left';
+      if (lb.length === 0) {
+        ctx.fillStyle = '#aaa';
+        ctx.fillText('No scores yet — go play!', 80, 120);
+      } else {
+        lb.forEach((e, i) => {
+          ctx.fillStyle = i < 3 ? '#FFD54A' : '#fff';
+          ctx.fillText(`${i + 1}. ${e.name}`, 50, 90 + i * 26);
+          ctx.textAlign = 'right';
+          ctx.fillText(String(e.score), SINGLE_W - 50, 90 + i * 26);
+          ctx.textAlign = 'left';
+        });
+      }
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.font = '13px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Tap to return', SINGLE_W / 2, H - 30);
+    }
+
+    function drawNameEntry() {
+      drawBackground({ xOffset: 0 });
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(0, 0, SINGLE_W, H);
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = 'bold 26px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('New High Score!', SINGLE_W / 2, H / 2 - 60);
+      ctx.fillStyle = '#fff';
+      ctx.font = '18px system-ui';
+      ctx.fillText(`Score: ${Math.floor(nameEntryScore)}`, SINGLE_W / 2, H / 2 - 25);
+      ctx.fillText('Enter name:', SINGLE_W / 2, H / 2 + 15);
+      ctx.fillStyle = '#222';
+      ctx.fillRect(SINGLE_W / 2 - 100, H / 2 + 30, 200, 36);
+      ctx.strokeStyle = '#FFD54A';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(SINGLE_W / 2 - 100, H / 2 + 30, 200, 36);
+      ctx.fillStyle = '#FFD54A';
+      ctx.font = '20px system-ui';
+      ctx.fillText(nameEntryText + (Math.floor(Date.now() / 500) % 2 ? '|' : ''), SINGLE_W / 2, H / 2 + 55);
+      ctx.fillStyle = '#4CAF50';
+      ctx.fillRect(SINGLE_W / 2 - 60, H / 2 + 90, 120, 40);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 16px system-ui';
+      ctx.fillText('Submit', SINGLE_W / 2, H / 2 + 116);
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (mode === 'menu') {
+        drawMenu();
+        return;
+      }
+      if (mode === 'ready') {
+        drawReadyScreen();
+        return;
+      }
+      if (mode === 'howto') {
+        drawHowTo();
+        return;
+      }
+      if (mode === 'leaderboard') {
+        drawLeaderboard();
+        return;
+      }
+      if (mode === 'nameentry') {
+        drawNameEntry();
+        return;
+      }
+
+      const players = [p1, p2].filter(Boolean);
+      for (const p of players) {
+        drawBackground(p);
+
+        if (mode === 'single') {
+          for (const r of p.rocks) drawRockAt(r.x, r.y, r.r, r.rot);
+          for (const f of p.fishes) if (!f.caught) drawFishAt(f.x, f.y, f.vx, f.vy, f.r);
+        } else {
+          for (const r of sharedRocks) {
+            drawRockAt(p.xOffset + r.localX, r.y, r.r, r.rot);
+          }
+          for (const f of sharedFishes) {
+            if (f.caught) continue;
+            drawFishAt(p.xOffset + f.localX, f.y, f.vx, f.vy, f.r);
+          }
+        }
+
+        if (p.invincibleTimer <= 0 || Math.floor(p.invincibleTimer * 10) % 2 === 0) {
+          drawPlayer(p);
+        }
+        drawZzz(p);
+        for (const pt of p.particles) {
+          const a = Math.max(0, 1 - pt.life / pt.maxLife);
+          ctx.fillStyle = pt.color + (a * 0.85) + ')';
+          ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size * a, 0, Math.PI * 2); ctx.fill();
+        }
+        drawUI(p, false);
+      }
+
+      if (mode === 'versus') {
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.fillRect(SINGLE_W - 3, 0, 6, H);
+        ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(SINGLE_W, 0); ctx.lineTo(SINGLE_W, H); ctx.stroke();
+      }
+
+      if (mode === 'single' && p1 && !p1.alive) {
+        ctx.fillStyle = 'rgba(0,0,0,0.6)';
+        ctx.fillRect(0, 0, SINGLE_W, H);
+        ctx.fillStyle = '#FFD54A';
+        ctx.font = 'bold 34px system-ui';
+        ctx.textAlign = 'center';
+        ctx.fillText('GAME OVER', SINGLE_W / 2, H / 2 - 50);
+        ctx.fillStyle = '#fff';
+        ctx.font = '18px system-ui';
+        ctx.fillText(`Score: ${p1.finalScore || p1.score}`, SINGLE_W / 2, H / 2 - 10);
+        if (qualifiesForLeaderboard(p1.finalScore || p1.score) && !p1.namePromptDone) {
+          ctx.fillStyle = 'rgba(255,217,61,0.85)';
+          ctx.font = '14px system-ui';
+          ctx.fillText('New high score! Enter name after Retry/Menu', SINGLE_W / 2, H / 2 + 28);
+        }
+        drawResultButtons(SINGLE_W);
+        ctx.textAlign = 'left';
+      }
+
+      drawVersusOrSharedResult();
+    }
+
+    function gameLoop(ts) {
+      if (!lastTime) lastTime = ts;
+      const dt = Math.min((ts - lastTime) / 1000, 0.05);
+      lastTime = ts;
+      update(dt);
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+    requestAnimationFrame(gameLoop);
+  </script>
+</body>
+</html>
