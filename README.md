@@ -1,18 +1,20 @@
 # Sleepy Psyduck River Raft
 
-A vertical white-water rafting HTML5 Canvas game. Play as a sleeping Psyduck on a floaty, dodge rocks, catch fish, and survive the stream.
+Vertical white-water rafting HTML5 game — single player, 2P split screen, and shared battle.
 
 ## Play
 
-Open `psyduck-raft.html` in a modern browser (Chrome recommended).
+**GitHub Pages:** https://xklonoa.github.io/sleepy-psyduck-river-raft/
+
+Or open `index.html` / `psyduck-raft.html` in any modern browser.
 
 ## Modes
 
 | Mode | Description |
 |------|-------------|
-| **Single Player** | Solo survival — top scores save to a local leaderboard |
-| **2P Split Screen** | Side-by-side; same obstacle pattern; higher score wins |
-| **2P Shared Battle** | Same river; bump each other; last player standing wins |
+| **Single Player** | Solo survival — top 20 scores with name entry |
+| **2P Split Screen** | Side-by-side; same obstacles; higher score wins |
+| **2P Shared Battle** | Same river; bump each other; last standing wins |
 
 ## Controls
 
@@ -26,20 +28,22 @@ Open `psyduck-raft.html` in a modern browser (Chrome recommended).
 
 **Steering:** Tap the same direction up to 3 times for a stronger turn.
 
-**Mobile (Single):** Tap relative to the duck — above/below/left/right to move; near the duck to open mouth.
+**Mobile (Single):** Tap relative to the duck.
 
 ## Features
 
-- Procedural SNES-style river visuals
-- Web Audio stream ambience and SFX (no external assets)
-- Local leaderboard (browser `localStorage`)
+- Ready screen after mode select
+- How to Play menu
+- Local leaderboard (top 20, name entry)
+- Procedural Web Audio SFX + title theme
 - Single self-contained HTML file
 
 ## Files
 
-- `psyduck-raft.html` — full game
+- `index.html` — game (for GitHub Pages)
+- `psyduck-raft.html` — same game
 - `psyduck-raft-plan.md` — design plan
 
 ## License
 
-Made for fun. Psyduck is a trademark of Nintendo/Game Freak/The Pokémon Company — this is a fan project.
+Fan project for fun. Psyduck is a trademark of Nintendo / Game Freak / The Pokémon Company.

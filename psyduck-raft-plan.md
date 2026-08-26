@@ -50,7 +50,7 @@ Tone: cute, light, SNES-style river racing.
 - 0 HP → explode → sink → out. Score freezes.
 
 ### Obstacles & collectibles
-- **Rocks:** Spawn upstream, drift toward the player (~5% slower than early versions). Shared pattern in multiplayer.
+- **Rocks:** Spawn upstream, drift toward the player.
 - **Fish:** Jump out of the water; catch while mouth is open briefly.
 
 ### Shared Battle only
@@ -59,41 +59,27 @@ Tone: cute, light, SNES-style river racing.
 - Last survivor wins immediately.
 
 ### Audio (Web Audio, no external files)
-- Title: upbeat watery melody (starts after first click/key).
+- Title: upbeat watery melody.
 - In-game: soft stream ambience.
 - SFX: rock hit, fish splash, fish eat, player bump.
 
 ### Visuals
 - Animated sky + clouds.
 - Parallax canyon walls.
-- 3D-ish water (perspective flow, currents, foam, sparkles).
-- Wake behind floaties.
+- 3D-ish water.
 - Yellow floaty (P1) / blue floaty (P2).
 
 ---
 
 ## UI Flow
-1. **Title menu** — pick mode (click button or ↑↓ + Enter).
-2. **Gameplay** — HUD: hearts, score, controls hint.
-3. **Results** — winner / score.
-   - **R** → same mode again  
-   - **Esc / M** → title  
-   - Click upper area → restart; lower → menu  
+1. **Title menu** — pick mode (or How to Play / Leaderboard).
+2. **Ready screen** — tap / press any key to start.
+3. **Gameplay** — HUD: hearts, score, controls.
+4. **Results** — Retry / Menu buttons; name entry for high scores.
 
 ---
 
 ## Technical
-- Single file: `artifacts/psyduck-raft.html`
-- HTML5 Canvas + `requestAnimationFrame`
+- Single file HTML5 Canvas + `requestAnimationFrame`
 - No external assets (procedural art + Web Audio)
 - Runs in browser (PC recommended for 2P keyboard)
-
----
-
-## Possible next steps (optional)
-- Difficulty tiers / speed ramps
-- Power-ups (shield, slow-mo)
-- Local high score save
-- More obstacle types (logs, whirlpools)
-- Pause menu
-- Mobile dual-touch controls for Shared Battle
